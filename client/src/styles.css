@@ -3593,3 +3593,8 @@ button:disabled {
   font-size: 11px;
   line-height: 1.5;
 }
+
+/* 좁은 칸에서 시각이 잘리지 않게 시계 그림을 뺀다. 휴대폰에서는 칸을 누르면 시각 고르기가 열린다 */
+.quiet-times input::-webkit-calendar-picker-indicator {
+  display: none;
+}
