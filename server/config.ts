@@ -27,6 +27,12 @@ export const CALL_RING_MS = 35 * 1000;
 
 export const IS_PROD = process.env.NODE_ENV === 'production';
 
+/** 통화 중에 연결이 끊긴 사람이 다시 붙기를 기다리는 시간 */
+export const CALL_GRACE_MS = num(process.env.CALL_GRACE_MS, 25_000);
+
+/** 로그인한 채로 이만큼 쓰지 않은 기기는 다시 인증해야 한다 */
+export const SESSION_KEEP_MS = num(process.env.SESSION_KEEP_DAYS, 90) * 86_400_000;
+
 /** 휴대폰 인증번호 */
 export const OTP_TTL_MS = 3 * 60 * 1000;
 export const OTP_RESEND_MS = 30 * 1000;
@@ -47,6 +53,40 @@ export const WORKER_SLOT = num(process.env.WORKER_SLOT, -1);
 export const TRUST_PROXY = num(process.env.TRUST_PROXY, 0);
 /** 한 계정이 동시에 열 수 있는 연결 수 */
 export const MAX_SOCKETS_PER_USER = 5;
+
+// ───────── 여러 서버 (한 대로 쓸 때는 비워 둔다)
+
+/** 이 서버의 이름. 서버마다 달라야 한다 */
+export const NODE_NAME = process.env.NODE_NAME || 'main';
+/** 다른 서버의 상태 보고가 이만큼 끊기면 멈춘 것으로 본다 */
+export const NODE_SILENT_MS = num(process.env.NODE_SILENT_MS, 45_000);
+/** PostgreSQL 주소. 비어 있으면 DATA_DIR 의 SQLite 파일을 쓴다 */
+export const DATABASE_URL = process.env.DATABASE_URL ?? '';
+/** 작업 프로세스 하나가 PostgreSQL 에 여는 연결 수 */
+export const PG_POOL = num(process.env.PG_POOL, 6);
+/** Redis 주소. 서버끼리 실시간 소식을 주고받는다. 비어 있으면 이 서버 안에서만 주고받는다 */
+export const REDIS_URL = process.env.REDIS_URL ?? '';
+/** 서버 비밀 열쇠. 비어 있으면 DATA_DIR/secret.key 를 만들어 쓴다. 서버가 여러 대면 모두 같은 값을 줘야 한다 */
+export const SECRET_KEY = process.env.SECRET_KEY ?? '';
+/** 푸시 열쇠. 비어 있으면 DATA_DIR/vapid.json 을 만들어 쓴다 */
+export const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY ?? '';
+export const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY ?? '';
+
+/** S3 와 같은 방식으로 쓰는 저장소(AWS S3, Cloudflare R2, 네이버 클라우드 Object Storage 등) */
+export interface S3Config {
+  endpoint: string;
+  bucket: string;
+  region: string;
+  accessKey: string;
+  secretKey: string;
+}
+function s3Config(prefix: string): S3Config | null {
+  const v = (name: string) => process.env[`${prefix}_${name}`] ?? '';
+  if (!v('ENDPOINT') || !v('BUCKET')) return null;
+  return { endpoint: v('ENDPOINT').replace(/\/$/, ''), bucket: v('BUCKET'), region: v('REGION') || 'auto', accessKey: v('ACCESS_KEY'), secretKey: v('SECRET_KEY') };
+}
+/** 사진·음성을 둘 곳. 비어 있으면 DATA_DIR/uploads. 서버가 여러 대면 모두가 함께 보는 곳이어야 한다 */
+export const UPLOAD_S3 = s3Config('UPLOAD_S3');
 
 // ───────── 통화 중계(TURN)
 
@@ -86,6 +126,12 @@ export const BACKUP_DIR = process.env.BACKUP_DIR ? path.resolve(process.env.BACK
 /** 날마다 백업할 시각(0~23시, 서버 시각). -1 이면 자동 백업을 하지 않는다 */
 export const BACKUP_HOUR = num(process.env.BACKUP_HOUR, 4);
 export const BACKUP_KEEP = num(process.env.BACKUP_KEEP, 7);
+
+/** 백업을 서버 밖에도 보관할 곳. 비어 있으면 이 서버에만 둔다 */
+export const BACKUP_S3 = s3Config('BACKUP_S3');
+/** 밖으로 내보내는 백업을 잠그는 암호. 이것이 없으면 내보내지 않는다. 잃어버리면 백업을 열 수 없다 */
+export const BACKUP_PASSPHRASE = process.env.BACKUP_PASSPHRASE ?? '';
+export const BACKUP_REMOTE_KEEP = num(process.env.BACKUP_REMOTE_KEEP, 30);
 
 /** /metrics 를 읽을 때 필요한 암호. 비어 있으면 /metrics 를 닫아 둔다 */
 export const METRICS_TOKEN = process.env.METRICS_TOKEN ?? '';

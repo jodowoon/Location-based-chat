@@ -21,6 +21,8 @@ const count = Math.min(200, Number(countArg) || 8);
 
 const NAMES = ['하늘', '민트초코', '산책러', '밤공기', '라떼한잔', '도토리', '새벽달', '고양이집사', '파도', '초록우산', '보리', '여름밤'];
 const BIOS = ['동네 산책 좋아해요', '커피 마실 분?', '퇴근하고 한강 가는 중', '맛집 추천 받아요', '', '러닝 같이 해요', '책 읽는 중', '심심해요 말 걸어 주세요'];
+const TAGS = [['커피', '산책'], ['맛집', '영화'], ['러닝', '운동'], ['반려묘', '독서'], ['음악', '게임', '커피'], ['여행', '사진']];
+const STATUSES = ['커피 마시는 중', '', '산책하러 나왔어요', '', '', '점심 뭐 먹지'];
 const REPLIES = ['안녕하세요! 반가워요', '오 근처에 계시네요', '저도 방금 지도 보고 있었어요', '오늘 날씨 좋죠?', 'ㅎㅎ 네 맞아요', '어디 가시는 길이에요?'];
 const pick = <T,>(list: T[]) => list[Math.floor(Math.random() * list.length)];
 
@@ -69,10 +71,14 @@ function startBot(token: string, i: number) {
   const speed = 0.8 + Math.random() * 1.2; // 초속 m — 걷는 속도
   let meId = '';
 
-  socket.on('init', (p: { me: { id: string; bio: string } }) => {
+  socket.on('init', (p: { me: { id: string; bio: string; tags: string[]; needsConsent: boolean } }) => {
     meId = p.me.id;
     botIds.add(meId);
+    // 약관이 바뀌었으면 봇도 다시 동의해야 쓸 수 있다
+    if (p.me.needsConsent) socket.emit('consent:agree', { agree: { terms: true, privacy: true, location: true, age14: true }, birthDate: '1995-05-05' });
     if (!p.me.bio) socket.emit('profile:update', { bio: BIOS[i % BIOS.length] });
+    if (!p.me.tags.length) socket.emit('profile:update', { tags: TAGS[i % TAGS.length] });
+    if (STATUSES[i % STATUSES.length]) socket.emit('profile:update', { status: STATUSES[i % STATUSES.length] });
   });
   socket.on('connect_error', (e) => console.error(`봇 ${i}: ${e.message}`));
 
@@ -85,8 +91,8 @@ function startBot(token: string, i: number) {
     socket.emit('loc:update', { lat, lng });
   }, 1000);
 
-  socket.on('msg:new', ({ message }: { message: { roomId: string; senderId: string } }) => {
-    if (message.senderId === meId) return;
+  socket.on('msg:new', ({ message }: { message: { roomId: string; senderId: string; kind: string } }) => {
+    if (message.senderId === meId || message.kind === 'system') return;
     socket.emit('msg:read', { roomId: message.roomId });
     setTimeout(() => socket.emit('typing', { roomId: message.roomId }), 500);
     setTimeout(() => socket.emit('msg:send', { roomId: message.roomId, body: pick(REPLIES) }), 1800 + Math.random() * 1200);

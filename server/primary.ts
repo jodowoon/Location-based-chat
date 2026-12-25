@@ -4,21 +4,40 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startHub } from './bus';
-import { ALERT_WEBHOOK_URL, BACKUP_HOUR, DATA_DIR, HTTPS_PORT, IS_PROD, PORT, WORKERS } from './config';
-import * as db from './db'; // 여기서 DB 구조를 만들고 고친다 (작업 프로세스는 하지 않는다)
+import { ALERT_WEBHOOK_URL, BACKUP_HOUR, DATABASE_URL, DATA_DIR, HTTPS_PORT, IS_PROD, NODE_NAME, NODE_SILENT_MS, PORT, REDIS_URL, SECRET_KEY, WORKERS } from './config';
+import * as db from './db';
+import { migrate, pending } from './sql/migrations';
 import './auth'; // 비밀 열쇠 파일을 작업 프로세스보다 먼저 만들어 둔다
 import './push'; // 푸시 열쇠도 마찬가지
 import { runBackup } from './backup';
+import type { SqliteDriver } from './sql/sqlite';
 import { sms, smsIsDev } from './sms';
-
-db.resetEphemeral();
-// 작업 프로세스끼리 소식을 주고받는 통로 (bus.ts)
-const busPath = await startHub();
 
 const quiet = process.env.QUIET === '1';
 const log = (...a: unknown[]) => {
   if (!quiet) console.log(...a);
 };
+
+// ── DB 구조를 최신으로 (작업 프로세스는 하지 않는다)
+
+// 이미 자료가 있는 SQLite 의 구조를 바꾸기 전에는 파일을 통째로 복사해 둔다. 잘못되면 이것으로 되돌린다
+const dbFile = path.join(DATA_DIR, 'app.db');
+const todo = await pending(db.db);
+if (todo.length && db.db.dialect === 'sqlite' && todo[0].id > 1) {
+  const copy = path.join(DATA_DIR, `app.before-v${todo.at(-1)!.id}.db`);
+  if (!fs.existsSync(copy)) await (db.db as SqliteDriver).raw.backup(copy);
+  log(`구조를 바꾸기 전의 자료를 남겨 두었습니다: ${path.relative(process.cwd(), copy)} (${path.basename(dbFile)} 를 되돌릴 때 씁니다)`);
+}
+await migrate(db.db, log);
+await db.resetEphemeral();
+
+if (REDIS_URL && !DATABASE_URL) console.error('REDIS_URL 을 주었지만 DATABASE_URL 이 없습니다. SQLite 파일은 서버끼리 함께 쓸 수 없습니다.');
+if (REDIS_URL && !SECRET_KEY) console.error('서버가 여러 대면 SECRET_KEY 와 VAPID_* 를 모든 서버에 같은 값으로 줘야 합니다. 다르면 로그인과 알림이 서버마다 어긋납니다.');
+
+// 작업 프로세스끼리(서버가 여러 대면 다른 서버와도) 소식을 주고받는 통로 (bus.ts)
+const busPath = await startHub(() => {
+  for (const w of Object.values(cluster.workers ?? {})) if (w?.isConnected()) w.send({ t: 'resync' }, () => undefined);
+});
 
 /** 운영자에게 알린다. 알릴 곳이 없으면 서버 기록에만 남는다 */
 function alert(text: string) {
@@ -83,7 +102,7 @@ function spawn(slot: number) {
     readyCount++;
     if (!announced && readyCount >= WORKERS) {
       announced = true;
-      console.log(`http://localhost:${PORT}  (작업 프로세스 ${WORKERS}개)`);
+      console.log(`http://localhost:${PORT}  (작업 프로세스 ${WORKERS}개, ${db.db.dialect === 'postgres' ? 'PostgreSQL' : 'SQLite'}${REDIS_URL ? ', Redis' : ''})`);
       if (HTTPS_PORT) for (const ip of lanIps) log(`휴대폰에서: https://${ip}:${HTTPS_PORT}`);
       if (smsIsDev) log('문자 시험 모드: 인증번호를 실제로 보내지 않고 화면과 이 창에 보여 줍니다.');
       else if (!sms) console.error('문자 발송이 설정되지 않아 가입·로그인을 할 수 없습니다. SMS_PROVIDER 를 설정하세요.');
@@ -92,7 +111,14 @@ function spawn(slot: number) {
   });
 }
 
-cluster.on('exit', (worker: Worker, code) => {
+/** 사라진 연결의 뒤처리(통화 정리·접속 종료 알림)를 살아 있는 작업 프로세스 하나에 맡긴다 */
+function handOver(gone: { socket_id: string; user_id: string }[]) {
+  const alive = Object.values(cluster.workers ?? {}).find((w) => w && !w.isDead() && w.isConnected());
+  if (!alive || !gone.length) return;
+  alive.send({ t: 'worker-gone', sockets: gone.map((g) => g.socket_id), users: [...new Set(gone.map((g) => g.user_id))] }, () => undefined);
+}
+
+cluster.on('exit', async (worker: Worker, code) => {
   const slot = slotOf.get(worker.id);
   slotOf.delete(worker.id);
   if (slot === undefined || stopping) return;
@@ -100,14 +126,11 @@ cluster.on('exit', (worker: Worker, code) => {
   // 죽은 프로세스에 붙어 있던 연결을 접속 목록에서 지우고, 살아 있는 프로세스에게 뒤처리(통화 끊기·접속 종료 알림)를 맡긴다
   let gone: { socket_id: string; user_id: string }[] = [];
   try {
-    gone = db.online.clearWorker(slot);
+    gone = await db.online.clearWorker(NODE_NAME, slot);
   } catch (e) {
     console.error('[primary] 접속 목록 정리 실패', e);
   }
-  const alive = Object.values(cluster.workers ?? {}).find((w) => w && !w.isDead() && w.isConnected());
-  if (alive && gone.length) {
-    alive.send({ t: 'worker-gone', sockets: gone.map((g) => g.socket_id), users: [...new Set(gone.map((g) => g.user_id))] }, () => undefined);
-  }
+  handOver(gone);
 
   const now = Date.now();
   recentExits.push(now);
@@ -122,17 +145,26 @@ for (let i = 0; i < WORKERS; i++) spawn(i);
 // ── 지켜보기: 응답이 느려진 프로세스가 있으면 알린다
 
 const slowStreak = new Map<number, number>();
-setInterval(() => {
+setInterval(async () => {
   try {
-    for (const w of db.stats.workers()) {
+    for (const w of await db.stats.workers()) {
+      if (w.node !== NODE_NAME) continue; // 다른 서버는 그쪽 주 프로세스가 본다
       const n = w.lag_ms > 300 ? (slowStreak.get(w.slot) ?? 0) + 1 : 0;
       slowStreak.set(w.slot, n);
       if (n === 3) alert(`작업 프로세스 ${w.slot}번의 응답이 느립니다(지연 ${w.lag_ms}ms, 연결 ${w.sockets}개).`);
     }
+    // 다른 서버가 통째로 멈췄으면(전원, 네트워크) 그 서버에 붙어 있던 사람들을 접속 목록에서 걷어 낸다
+    for (const node of await db.online.deadNodes(NODE_SILENT_MS)) {
+      const gone = await db.online.clearNode(node);
+      if (!gone.length) continue; // 또 다른 서버가 먼저 처리했다
+      await db.stats.forget(node);
+      handOver(gone);
+      alert(`서버 ${node} 의 응답이 끊겼습니다. 붙어 있던 연결 ${gone.length}개를 정리했습니다.`);
+    }
   } catch {
     /* 다음에 다시 본다 */
   }
-}, 15_000).unref();
+}, Math.min(15_000, NODE_SILENT_MS / 3)).unref();
 
 // ── 날마다 백업
 
@@ -144,7 +176,7 @@ if (BACKUP_HOUR >= 0) {
     if (now.getHours() !== BACKUP_HOUR || day === lastDay) return;
     lastDay = day;
     runBackup()
-      .then((dir) => log(`백업 완료: ${dir}`))
+      .then((r) => log(`백업 완료: ${r.dir}${r.remote ? `, 서버 밖: ${r.remote}` : ''}`))
       .catch((e) => alert(`백업 실패: ${e?.message ?? e}`));
   }, 60_000).unref();
 }
@@ -154,8 +186,8 @@ if (BACKUP_HOUR >= 0) {
 function stop() {
   if (stopping) return;
   stopping = true;
-  for (const w of Object.values(cluster.workers ?? {})) w?.send({ t: 'shutdown' });
-  setTimeout(() => process.exit(0), 1200);
+  for (const w of Object.values(cluster.workers ?? {})) w?.send({ t: 'shutdown' }, () => undefined);
+  setTimeout(() => process.exit(0), 1500);
 }
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);

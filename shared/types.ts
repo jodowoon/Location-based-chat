@@ -5,10 +5,28 @@ export interface PublicUser {
   nickname: string;
   bio: string;
   avatar: string | null;
+  /** 관심사 (INTERESTS 안에서 고른 것) */
+  tags: string[];
+  /** 지금 상태를 알리는 짧은 글. 쓴 지 24시간이 지나면 사라진다 */
+  status: string;
+  /** status 가 사라지는 시각. 상태가 없으면 0 */
+  statusUntil: number;
+}
+
+/** 내 위치를 누구에게 보일까. all: 모두에게, friends: 친구에게만, none: 비공개 */
+export type Visibility = 'all' | 'friends' | 'none';
+
+/** 알림 설정. 계정에 저장되어 모든 기기에 똑같이 적용된다 */
+export interface NotifyPrefs {
+  /** 알림에 보낸 사람과 내용을 보인다. 끄면 "새 메시지가 왔어요"만 뜬다 */
+  preview: boolean;
+  /** 방해 금지 시간. from·to 는 그날 0시부터의 분(0~1439). 자정을 넘겨도 된다 */
+  quiet: { on: boolean; from: number; to: number; tz: string };
 }
 
 export interface Me extends PublicUser {
-  shareLocation: boolean;
+  visibility: Visibility;
+  notify: NotifyPrefs;
   /** 가입한 휴대폰 번호의 끝 4자리 (번호 전체는 서버에도 없다) */
   phoneTail: string | null;
   /** 지금 판의 약관에 아직 동의하지 않았다 — 동의하기 전에는 앱을 쓸 수 없다 */
@@ -18,8 +36,11 @@ export interface Me extends PublicUser {
   isAdmin: boolean;
 }
 
-/** text: 글, image: 사진(body 는 사진 주소), call: 통화 기록(body 는 CallLog 를 JSON 으로 적은 것) */
-export type MessageKind = 'text' | 'image' | 'call';
+/**
+ * text: 글, image: 사진(body 는 주소), voice: 음성 메시지(body 는 주소, sec 는 길이),
+ * call: 통화 기록(body 는 CallLog 를 JSON 으로 적은 것), system: 들어옴·나감 안내, deleted: 보낸 사람이 지운 메시지
+ */
+export type MessageKind = 'text' | 'image' | 'voice' | 'call' | 'system' | 'deleted';
 
 export interface CallLog {
   kind: CallKind;
@@ -36,11 +57,37 @@ export interface Message {
   kind: MessageKind;
   body: string;
   createdAt: number;
+  /** 음성 메시지의 길이(초) */
+  sec?: number;
+  /** 보낸 기기가 붙인 번호. 다시 보내도 두 번 올라가지 않게 한다 */
+  clientId?: string;
+  replyTo?: ReplyRef;
+  /** 공감: 이모티콘 → 누른 사람들 */
+  reactions?: Record<string, string[]>;
+}
+
+/** 답장이 가리키는 원래 메시지 */
+export interface ReplyRef {
+  id: number;
+  senderId: string;
+  kind: MessageKind;
+  body: string;
 }
 
 export interface Room {
   id: string;
-  peer: PublicUser;
+  /** direct: 두 사람의 대화방, group: 동네 단체 대화방 */
+  kind: 'direct' | 'group';
+  /** 두 사람 대화방의 상대. 단체방이면 null */
+  peer: PublicUser | null;
+  /** 단체방 이름. 두 사람 대화방이면 '' */
+  title: string;
+  /** 단체방에 들어와 있는 사람 수 */
+  memberCount: number;
+  /** 단체방을 만든(또는 넘겨받은) 사람 */
+  ownerId: string | null;
+  /** 이 대화방의 알림을 껐는가 (나에게만 적용) */
+  muted: boolean;
   createdAt: number;
   lastActivityAt: number;
   /** 이 시각이 지나면 대화방이 통째로 지워진다 */
@@ -54,6 +101,46 @@ export interface Room {
 
 export interface Friend extends PublicUser {
   since: number;
+}
+
+/** 새 메시지가 왔을 때 대화방에서 바뀌는 것 (단체방은 사람마다 따로 계산하지 않고 이것만 보낸다) */
+export interface RoomPatch {
+  id: string;
+  lastMessage: Message;
+  lastActivityAt: number;
+  expiresAt: number;
+}
+
+export interface GroupMember extends PublicUser {
+  owner: boolean;
+}
+
+/** 주변에서 찾은 단체방 */
+export interface NearbyGroup {
+  id: string;
+  title: string;
+  memberCount: number;
+  /** 나와의 거리(m). 방의 위치는 약 1km 단위로 뭉뚱그려져 있다 */
+  distance: number;
+  joined: boolean;
+  lastActivityAt: number;
+}
+
+export interface NearbyPerson {
+  user: PublicUser;
+  /** 나와의 거리(m) */
+  distance: number;
+  online: boolean;
+  friend: boolean;
+}
+
+/** 로그인해 둔 기기 */
+export interface Device {
+  id: string;
+  name: string;
+  current: boolean;
+  createdAt: number;
+  lastSeenAt: number;
 }
 
 export type CallKind = 'audio' | 'video';
@@ -120,6 +207,8 @@ export interface MapView {
   n: number;
   e: number;
   zoom: number;
+  /** 이 관심사를 하나라도 가진 사람만 본다. 비어 있으면 모두 */
+  tags?: string[];
 }
 
 /** 이 확대 단계부터 사람이 한 명씩 보인다 */
@@ -132,9 +221,30 @@ export const BIO_MAX = 30;
 export const MESSAGE_MAX = 1000;
 /** 대화로 보내는 사진 한 장의 최대 크기(바이트) */
 export const PHOTO_MAX_BYTES = 480_000;
+/** 음성 메시지의 최대 크기(바이트)와 길이(초) */
+export const VOICE_MAX_BYTES = 480_000;
+export const VOICE_MAX_SEC = 60;
+export const STATUS_MAX = 20;
+export const GROUP_TITLE_MAX = 20;
+export const GROUP_MAX_MEMBERS = 50;
+/** 단체방을 찾고 들어갈 수 있는 거리(m) */
+export const GROUP_RADIUS_M = 3000;
+/** 주변 목록에서 볼 수 있는 가장 먼 거리(m) */
+export const NEARBY_RADIUS_M = 5000;
+/** 한 번에 불러오는 지난 대화 수 */
+export const HISTORY_PAGE = 60;
+
+export const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏'] as const;
+
+export const TAGS_MAX = 5;
+export const INTERESTS = [
+  '커피', '맛집', '산책', '러닝', '등산', '자전거', '운동', '헬스',
+  '독서', '영화', '음악', '게임', '여행', '사진', '요리', '술 한잔',
+  '반려견', '반려묘', '공부', '개발', '외국어', '육아', '봉사', '동네 친구',
+] as const;
 
 /** 약관 판. 약관 내용을 바꾸면 이 값을 올린다 — 모든 사람이 다음 접속 때 다시 동의하게 된다 */
-export const LEGAL_VERSION = '2026-12-25';
+export const LEGAL_VERSION = '2026-12-25.2';
 /** 가입할 수 있는 가장 어린 나이(만) */
 export const MIN_AGE = 14;
 /** 이 날짜가 지나면 사실상 풀리지 않는 정지(영구 정지)를 뜻한다 */
@@ -210,8 +320,21 @@ export interface AdminStats {
   suspended: number;
   openReports: number;
   pendingPhotos: number;
-  workers: { slot: number; sockets: number; lagMs: number; rssMb: number; upSec: number }[];
+  openErrors: number;
+  workers: { node: string; slot: number; sockets: number; lagMs: number; rssMb: number; upSec: number }[];
   messagesPerMin: number;
 }
 
 export type AdminAction = 'none' | 'warn' | 'suspend7' | 'suspend30' | 'ban';
+
+/** 사용자 화면에서 난 오류. 같은 오류는 한 줄로 모인다 */
+export interface AdminError {
+  id: number;
+  message: string;
+  stack: string;
+  screen: string;
+  agent: string;
+  count: number;
+  firstAt: number;
+  lastAt: number;
+}

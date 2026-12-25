@@ -1,0 +1,134 @@
+// 운영자 화면. 모든 요청마다 운영자인지 다시 확인한다.
+import * as db from '../../db';
+import * as moderation from '../../moderation';
+import * as presence from '../../presence';
+import * as storage from '../../storage';
+import { FOREVER, REPORT_REASONS } from '../../../shared/types';
+import type { AdminAction, AdminReport, AdminStats } from '../../../shared/types';
+import { handle, io, notifyPeers, requireUser, toUser, userRoom, type S } from '../io';
+import { AppError, chars, cleanText } from '../validate';
+import { closeCallsOf } from './calls';
+
+const DAY = 86_400_000;
+
+/** 이용 정지: 지금 접속해 있으면 알리고 끊는다. 정지 기간에는 로그인도 연결도 되지 않는다 */
+async function suspend(userId: string, until: number, reason: string) {
+  await db.setSuspension(userId, until, reason);
+  await closeCallsOf(userId);
+  presence.remove(userId);
+  io.in(userRoom(userId)).emit('suspended', { until, reason });
+  setTimeout(() => io.in(userRoom(userId)).disconnectSockets(true), 150);
+}
+
+const toAdminReport = (r: Omit<db.ReportRow, 'evidence'>): AdminReport => ({
+  id: r.id,
+  reporterId: r.reporter_id,
+  reporterName: r.reporter_name,
+  targetId: r.target_id,
+  targetName: r.target_name,
+  reason: r.reason as AdminReport['reason'],
+  detail: r.detail,
+  status: r.status,
+  action: r.action,
+  note: r.note,
+  createdAt: r.created_at,
+  resolvedAt: r.resolved_at,
+});
+
+export function bind(socket: S) {
+  const uid = socket.data.uid;
+
+  const admin = (event: string, fn: (data: any) => unknown) =>
+    handle(socket, event, async (d) => {
+      if (!(await db.getMe(uid))?.isAdmin) throw new AppError('운영자만 할 수 있어요');
+      return fn(d);
+    });
+
+  admin('admin:stats', async (): Promise<{ stats: AdminStats }> => {
+    const { messagesLastMin, ...t } = await db.stats.totals();
+    const now = Date.now();
+    const workers = (await db.stats.workers()).map((w) => ({
+      node: w.node,
+      slot: w.slot,
+      sockets: w.sockets,
+      lagMs: w.lag_ms,
+      rssMb: w.rss_mb,
+      upSec: Math.round((now - w.started_at) / 1000),
+    }));
+    return { stats: { ...t, messagesPerMin: messagesLastMin, workers } };
+  });
+
+  admin('admin:reports', async (d) => ({ reports: (await db.reports.list(d.open !== false)).map(toAdminReport) }));
+
+  admin('admin:report', async (d) => {
+    const r = typeof d.id === 'string' ? await db.reports.get(d.id) : undefined;
+    if (!r) throw new AppError('사라진 신고예요');
+    return { report: { ...toAdminReport(r), evidence: JSON.parse(r.evidence), target: await db.getAdminUser(r.target_id) } as AdminReport };
+  });
+
+  admin('admin:resolve', async (d) => {
+    const r = typeof d.id === 'string' ? await db.reports.get(d.id) : undefined;
+    if (!r || r.status !== 'open') throw new AppError('이미 처리된 신고예요');
+    const action: AdminAction = ['none', 'warn', 'suspend7', 'suspend30', 'ban'].includes(d.action) ? d.action : 'none';
+    const note = d.note === undefined ? '' : cleanText(d.note, 200);
+    const reason = REPORT_REASONS[r.reason as keyof typeof REPORT_REASONS] ?? '운영 기준 위반';
+    if (!(await db.reports.resolve(r.id, action === 'none' ? 'dismissed' : 'resolved', action, note, uid))) {
+      throw new AppError('이미 처리된 신고예요');
+    }
+    if (action === 'warn') toUser(r.target_id).emit('notice', { text: `운영 기준 위반(${reason})으로 경고를 받았어요. 반복되면 이용이 제한돼요.` });
+    else if (action === 'suspend7') await suspend(r.target_id, Date.now() + 7 * DAY, reason);
+    else if (action === 'suspend30') await suspend(r.target_id, Date.now() + 30 * DAY, reason);
+    else if (action === 'ban') await suspend(r.target_id, FOREVER, reason);
+  });
+
+  admin('admin:photos', async () => ({
+    photos: (await db.photos.pending()).map((p) => ({ id: p.id, url: p.url, userId: p.user_id, nickname: p.nickname, createdAt: p.created_at })),
+  }));
+
+  admin('admin:photo', async (d) => {
+    const p = Number.isInteger(d.id) ? await db.photos.get(d.id) : undefined;
+    if (!p || p.status !== 'pending') throw new AppError('이미 처리된 사진이에요');
+    await db.photos.set(p.id, d.ok ? 'ok' : 'removed');
+    if (d.ok || !(await db.photos.clearAvatar(p.user_id, p.url))) return; // 그 사이 본인이 바꿨으면 내릴 것이 없다
+    storage.remove(p.url);
+    const pub = await db.getPublicUser(p.user_id);
+    if (!pub) return;
+    presence.setProfile(pub.id, pub);
+    await notifyPeers(pub.id, 'user:update', { user: pub });
+    toUser(pub.id).emit('me:update', { me: await db.getMe(pub.id) });
+    toUser(pub.id).emit('notice', { text: '프로필 사진이 운영 기준에 맞지 않아 내려졌어요.' });
+  });
+
+  admin('admin:users', async (d) => ({ users: await db.searchUsers(typeof d.q === 'string' ? d.q.slice(0, 40) : '') }));
+
+  admin('admin:suspend', async (d) => {
+    const target = await requireUser(d.userId);
+    if (target.id === uid) throw new AppError('나를 정지할 수는 없어요');
+    const days = Number(d.days);
+    const reason = () => cleanText(d.reason ?? '', 100) || '운영 기준 위반';
+    if (days === 0) await db.setSuspension(target.id, 0, null);
+    else if (days < 0) await suspend(target.id, FOREVER, reason());
+    else if (Number.isFinite(days) && days <= 3650) await suspend(target.id, Date.now() + days * DAY, reason());
+    else throw new AppError('기간을 확인해 주세요');
+    return { user: await db.getAdminUser(target.id) };
+  });
+
+  admin('admin:words', async () => ({ words: await db.words.list() }));
+
+  admin('admin:word', async (d) => {
+    const word = cleanText(d.word, 20).toLowerCase();
+    if (chars(word) < 2) throw new AppError('두 글자 이상이어야 해요');
+    await (d.remove ? db.words.remove(word) : db.words.add(word));
+    await moderation.reload();
+    io.serverSideEmit('words');
+    return { words: await db.words.list() };
+  });
+
+  admin('admin:errors', async () => ({ errors: await db.clientErrors.list() }));
+  admin('admin:error-clear', async (d) => {
+    if (Number.isInteger(d.id)) await db.clientErrors.remove(d.id);
+    return { errors: await db.clientErrors.list() };
+  });
+}
+
+io.on('words', () => void moderation.reload());

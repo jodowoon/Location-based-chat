@@ -258,13 +258,20 @@ async function runMain() {
   process.env.DATA_DIR = dataDir;
   process.env.QUIET = '1';
   const db = await import('../db');
-  const seedAll = db.db.transaction(() => {
+  const { migrate } = await import('../sql/migrations');
+  const { LEGAL_VERSION } = await import('../../shared/types');
+  await migrate(db.db);
+  await db.db.tx(async (c) => {
+    const now = Date.now();
     for (let i = 0; i < total; i++) {
-      db.createUser({ id: idOf(i), nickname: `시험${i}`, phoneHash: `load:${seed}:${i}`, phoneTail: '0000', birthDate: '1995-05-05' });
-      db.createSession(sha256(tokenOf(seed, i)), idOf(i));
+      await c.run(
+        'INSERT INTO users (id, phone_hash, phone_tail, nickname, birth_date, consent_version, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        idOf(i), `load:${seed}:${i}`, '0000', `시험${i}`, '1995-05-05', LEGAL_VERSION, now,
+      );
+      await c.run('INSERT INTO sessions (token_hash, id, user_id, device, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6)', sha256(tokenOf(seed, i)), `s${i}`, idOf(i), '시험', now, now);
     }
   });
-  seedAll();
+  const count = async () => (await db.db.get<{ c: number }>('SELECT COUNT(*) AS c FROM messages'))!.c;
 
   // 2) 서버를 띄운다
   const env = {
@@ -319,7 +326,7 @@ async function runMain() {
     let online = 0;
     while (Date.now() - rampStart < rampMs + 30_000) {
       await sleep(1000);
-      online = db.online.count().users;
+      online = (await db.online.count()).users;
       if (online >= total) break;
     }
     const rampTook = (Date.now() - rampStart) / 1000;
@@ -328,7 +335,7 @@ async function runMain() {
 
     // 5) 측정
     for (const c of children) c.send({ t: 'measure' });
-    const msgBefore = (db.db.prepare('SELECT COUNT(*) c FROM messages').get() as { c: number }).c;
+    const msgBefore = await count();
     const samples: { lag: number; cpu: number; rss: number; sockets: number; primary: number }[] = [];
     const cpuOf = (pids: number[]): number[] => {
       try {
@@ -340,7 +347,7 @@ async function runMain() {
     const startedAt = Date.now();
     await sleep(6000); // 서버가 5초마다 적는 상태가 측정 구간의 것이 되게
     while (Date.now() - startedAt < seconds * 1000) {
-      const stats = db.stats.workers();
+      const stats = await db.stats.workers();
       const cpu = Math.max(...cpuOf(stats.map((s) => s.pid)));
       samples.push({
         primary: cpuOf([server.pid!])[0],
@@ -352,8 +359,8 @@ async function runMain() {
       await sleep(5000);
     }
     const took = (Date.now() - startedAt) / 1000;
-    const msgAfter = (db.db.prepare('SELECT COUNT(*) c FROM messages').get() as { c: number }).c;
-    const stillOnline = db.online.count().users;
+    const msgAfter = await count();
+    const stillOnline = (await db.online.count()).users;
     const walMb = (() => {
       try {
         return Math.round(fs.statSync(path.join(dataDir, 'app.db-wal')).size / 1048576);
@@ -400,7 +407,7 @@ async function runMain() {
     if (lost > 0) {
       console.log(`도착하지 않은 대화   ${lost.toLocaleString()}건`);
       // 어느 작업 프로세스에 붙은 사람이 보낸/받을 대화가 사라졌는지
-      const workerOf = new Map((db.db.prepare('SELECT user_id, worker FROM online').all() as { user_id: string; worker: number }[]).map((r) => [r.user_id, r.worker]));
+      const workerOf = new Map((await db.db.all<{ user_id: string; worker: number }>('SELECT user_id, worker FROM online')).map((r) => [r.user_id, r.worker]));
       const per = new Map<number, [number, number]>();
       for (const r of reports) for (const [k, v] of Object.entries(r.perUser)) per.set(Number(k), v);
       const table: Record<string, number> = {};
@@ -420,7 +427,7 @@ async function runMain() {
   } finally {
     stopAll();
     await sleep(1500);
-    db.db.close();
+    await db.db.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }

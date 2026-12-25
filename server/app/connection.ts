@@ -1,0 +1,178 @@
+// 연결 하나의 처음과 끝: 누구인지 확인하고, 첫 화면에 필요한 것을 주고, 끊기면 뒤처리를 한다.
+import crypto from 'node:crypto';
+import { MAP_TILES, MAX_SOCKETS_PER_USER, STUN_URLS, TTL_MS, TURN_CREDENTIAL, TURN_SECRET, TURN_URLS, TURN_USERNAME, WORKER_SLOT } from '../config';
+import * as db from '../db';
+import * as presence from '../presence';
+import * as push from '../push';
+import type { IceServer, InitPayload } from '../../shared/types';
+import { dropCaches, enqueue, handle, hasLocalSocket, io, loadCaches, localSockets, notifyPeers, sessionRoom, userRoom, type S } from './io';
+import * as map from './map';
+import { deviceName, requireAgreement, requireBirthDate, sha256 } from './validate';
+import * as admin from './features/admin';
+import * as calls from './features/calls';
+import * as friends from './features/friends';
+import * as groups from './features/groups';
+import * as profile from './features/profile';
+import * as rooms from './features/rooms';
+
+function iceServersFor(uid: string): IceServer[] {
+  const list: IceServer[] = STUN_URLS.length ? [{ urls: STUN_URLS }] : [];
+  if (!TURN_URLS.length) return list;
+  if (TURN_SECRET) {
+    // coturn 의 use-auth-secret 방식: 하루 동안만 쓸 수 있는 이름·암호
+    const username = `${Math.floor(Date.now() / 1000) + 24 * 3600}:${uid}`;
+    const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
+    list.push({ urls: TURN_URLS, username, credential });
+  } else if (TURN_USERNAME) list.push({ urls: TURN_URLS, username: TURN_USERNAME, credential: TURN_CREDENTIAL });
+  return list;
+}
+
+/** 약관 동의 전에는 내 정보만 준다 */
+async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
+  const base: InitPayload = {
+    me: (await db.getMe(uid))!,
+    rooms: [],
+    friends: [],
+    requestsIn: [],
+    requestsOut: [],
+    blocked: [],
+    online: [],
+    serverTime: Date.now(),
+    ttlMs: TTL_MS,
+    iceServers: [],
+    pushKey: push.publicKey,
+    mapTiles: MAP_TILES,
+    ringing: null,
+  };
+  if (gated) return base;
+  const [roomList, friendList, requestsIn, requestsOut, blocked, online, ringing] = await Promise.all([
+    db.listRooms(uid), db.listFriends(uid), db.listRequestsIn(uid), db.listRequestsOut(uid), db.listBlocked(uid), db.listOnlinePeerIds(uid), db.calls.ringingFor(uid),
+  ]);
+  const caller = ringing ? await db.getPublicUser(ringing.from_id) : null;
+  return {
+    ...base,
+    rooms: roomList,
+    friends: friendList,
+    requestsIn,
+    requestsOut,
+    blocked,
+    online,
+    iceServers: iceServersFor(uid),
+    ringing: ringing && caller ? { callId: ringing.id, from: caller, kind: ringing.kind } : null,
+  };
+}
+
+io.use(async (socket, next) => {
+  try {
+    const token = socket.handshake.auth?.token;
+    const session = typeof token === 'string' && token ? await db.getSession(sha256(token)) : null;
+    if (!session) return next(new Error('unauthorized'));
+    const { me, sessionId, suspended } = session;
+    if (suspended) {
+      const err = new Error('suspended') as Error & { data?: unknown };
+      err.data = { suspended };
+      return next(err);
+    }
+    if ((await db.online.countOf(me.id)) >= MAX_SOCKETS_PER_USER) return next(new Error('too_many'));
+    Object.assign(socket.data, {
+      uid: me.id,
+      name: me.nickname,
+      sessionId,
+      gated: me.needsConsent || me.needsBirthDate,
+      ready: false,
+      queue: Promise.resolve(),
+      waiting: 0,
+      view: null,
+      viewDirty: false,
+      mode: 'none',
+      sent: new Map(),
+      lastLocAt: 0,
+      locLogId: 0,
+      locOn: false,
+      recent: {},
+    });
+    next();
+  } catch (e) {
+    console.error('[connect]', e);
+    next(new Error('server_error'));
+  }
+});
+
+io.on('connection', (socket: S) => {
+  const { uid, sessionId } = socket.data;
+  db.later(async (c) => {
+    await db.online.add(c, socket.id, uid, WORKER_SLOT);
+    await db.sessions.touch(c, sessionId, deviceName(socket.handshake.headers['user-agent']));
+  });
+  const first = !hasLocalSocket(uid);
+  socket.join([userRoom(uid), sessionRoom(sessionId)]);
+
+  // 첫 화면 자료를 줄의 맨 앞에 세운다. 접속하자마자 온 부탁은 이것이 끝난 뒤에 차례로 처리된다
+  enqueue(socket, () => greet(socket, first));
+
+  for (const feature of [map, rooms, groups, friends, profile, calls, admin]) feature.bind(socket);
+
+  // 약관 동의 (약관이 바뀌었거나, 동의 절차가 생기기 전에 가입한 사람)
+  handle(socket, 'consent:agree', async (d) => {
+    const me = (await db.getMe(uid))!;
+    requireAgreement(d.agree);
+    await db.recordConsent(uid, me.needsBirthDate ? requireBirthDate(d.birthDate) : null);
+    // 같은 계정의 다른 기기도 함께 풀어 준다
+    io.in(userRoom(uid)).emit('consent:done', {});
+    io.serverSideEmit('ungate', uid);
+    await ungate(uid);
+    return { init: await buildInit(uid, false) };
+  });
+
+  socket.on('disconnect', () => {
+    calls.onSocketGone(socket.id).catch((e) => console.error('[call]', e));
+    map.endLocLog(socket);
+    if (!hasLocalSocket(uid)) dropCaches(uid);
+    // 접속 기록은 모아서 지우고, 지워진 뒤에 "이제 아무 기기도 접속해 있지 않은지" 본다
+    db.later(
+      async (c) => {
+        await db.online.remove(c, socket.id);
+        await db.sessions.touch(c, sessionId);
+      },
+      () => (hasLocalSocket(uid) ? undefined : announceGone(uid)),
+    );
+  });
+});
+
+async function greet(socket: S, first: boolean) {
+  const { uid, gated } = socket.data;
+  const me = await db.getMe(uid);
+  if (!me) {
+    socket.disconnect(true);
+    return;
+  }
+  await loadCaches(uid, me.visibility);
+  const cameOnline = first && !gated && !(await db.online.hasOther(uid, socket.id));
+  const init = await buildInit(uid, gated);
+  if (!socket.connected) return;
+  socket.emit('init', init);
+  socket.data.ready = true;
+  map.pushMap(socket); // 먼저 와 있던 지도 화면이 있으면 지금 채운다
+  if (cameOnline) {
+    presence.setOnline(uid, true);
+    await notifyPeers(uid, 'user:online', { id: uid, on: true });
+  }
+}
+
+/** 어느 기기로도 접속해 있지 않게 됐으면 알린다 */
+export async function announceGone(uid: string) {
+  if (await db.online.has(uid)) return;
+  presence.setOnline(uid, false);
+  await notifyPeers(uid, 'user:online', { id: uid, on: false });
+}
+
+/** 약관 동의가 끝난 계정의, 이 프로세스에 붙은 연결을 풀어 준다 */
+async function ungate(uid: string) {
+  for (const s of localSockets(uid)) s.data.gated = false;
+  if (!hasLocalSocket(uid)) return;
+  presence.setOnline(uid, true);
+  await notifyPeers(uid, 'user:online', { id: uid, on: true });
+}
+io.on('ungate', (uid: string) => {
+  ungate(uid).catch((e) => console.error('[ungate]', e));
+});

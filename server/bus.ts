@@ -5,11 +5,16 @@
 // 그 통로는 새로 들어온 연결을 작업 프로세스에 넘겨주는 데도 쓰인다. 대화·위치 전달이 같은 통로에 몰리면
 // 연결 넘겨주기가 멈추고, 그 뒤에 줄 선 전달이 그 프로세스에는 영영 가지 않는 것을 부하 시험에서 확인했다
 // (그 프로세스에 붙은 사람만 다른 사람의 대화를 받지 못한다). 통로를 나누면 주 프로세스가 내용을 풀어 볼 필요도 없어 더 가볍다.
+//
+// 서버가 여러 대면(REDIS_URL) 주 프로세스끼리 Redis 로 이어진다. 작업 프로세스는 그 사실을 알 필요가 없다:
+// 작업 프로세스 → 이 서버의 통로 → Redis → 다른 서버의 통로 → 그 서버의 작업 프로세스들.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { ClusterAdapterWithHeartbeat, type Adapter, type ClusterMessage, type ClusterResponse } from 'socket.io-adapter';
+import { REDIS_URL } from './config';
 
 /** 앞 4바이트가 길이인 묶음을 잘라 낸다 */
 class Frames {
@@ -34,22 +39,32 @@ const MAX_BACKLOG = 256 * 1024 * 1024;
 
 // ───────── 주 프로세스 쪽
 
+/** 다른 서버로 이어지는 길. 받은 묶음을 onFrames 로 넘겨주고, 보낼 묶음을 받는다 */
+interface Bridge {
+  send: (frame: Buffer) => void;
+}
+
 /** 통로를 열고 그 주소를 돌려준다. 작업 프로세스에는 환경 변수 BUS_PATH 로 넘긴다 */
-export function startHub(): Promise<string> {
+export async function startHub(onRelink: () => void = () => undefined): Promise<string> {
   const file = process.platform === 'win32' ? `\\\\.\\pipe\\gyeot-${process.pid}` : path.join(os.tmpdir(), `gyeot-${process.pid}.sock`);
   if (process.platform !== 'win32') fs.rmSync(file, { force: true });
   const peers = new Set<net.Socket>();
+  const toPeers = (whole: Buffer, except?: net.Socket) => {
+    for (const p of peers) {
+      if (p === except) continue;
+      if (p.writableLength > MAX_BACKLOG) p.destroy(); // 그 프로세스는 끊긴 것을 알고 스스로 끝나며, 다시 띄워진다
+      else p.write(whole);
+    }
+  };
+  const bridge = REDIS_URL ? await openBridge(REDIS_URL, toPeers, onRelink) : null;
 
   const server = net.createServer((sock) => {
     const frames = new Frames();
     peers.add(sock);
     sock.on('data', (chunk: Buffer) => {
       frames.push(chunk, (whole) => {
-        for (const p of peers) {
-          if (p === sock) continue;
-          if (p.writableLength > MAX_BACKLOG) p.destroy(); // 그 프로세스는 끊긴 것을 알고 스스로 끝나며, 다시 띄워진다
-          else p.write(whole);
-        }
+        toPeers(whole, sock);
+        bridge?.send(whole);
       });
     });
     const drop = () => peers.delete(sock);
@@ -62,6 +77,56 @@ export function startHub(): Promise<string> {
     server.once('error', reject);
     server.listen(file, () => resolve(file));
   });
+}
+
+const CHANNEL = 'gyeot:bus';
+
+async function openBridge(url: string, deliver: (whole: Buffer) => void, onRelink: () => void): Promise<Bridge> {
+  const { Redis } = await import('ioredis');
+  const me = crypto.randomBytes(8); // 내가 보낸 것이 되돌아오면 버린다
+  const opts = { maxRetriesPerRequest: null, enableOfflineQueue: false, retryStrategy: (n: number) => Math.min(n * 200, 3000) };
+  const pub = new Redis(url, opts);
+  const sub = new Redis(url, { ...opts, enableOfflineQueue: true });
+  let warned = false;
+  for (const r of [pub, sub]) {
+    r.on('error', (e: Error) => {
+      if (!warned) console.error('[redis] 다른 서버와의 연결이 끊겼습니다:', e.message);
+      warned = true;
+    });
+  }
+  // 한 박자(5ms) 동안 나온 것을 묶어 보낸다. 묶음 앞의 길이로 다시 나눌 수 있으므로 그대로 이어 붙이면 된다
+  let batch: Buffer[] = [];
+  let timer: NodeJS.Timeout | null = null;
+  const flush = () => {
+    timer = null;
+    const body = Buffer.concat([me, ...batch]);
+    batch = [];
+    pub.publish(CHANNEL, body).catch(() => undefined); // 끊긴 동안의 것은 버린다. 대화는 DB 에 있고, 위치는 다시 이어질 때 새로 맞춘다
+  };
+  sub.on('messageBuffer', (_ch: Buffer, body: Buffer) => {
+    if (body.subarray(0, 8).equals(me)) return;
+    for (let at = 8; at + 4 <= body.length; ) {
+      const end = at + 4 + body.readUInt32BE(at);
+      if (end > body.length) break;
+      deliver(body.subarray(at, end));
+      at = end;
+    }
+  });
+  await Promise.all([
+    sub.subscribe(CHANNEL),
+    pub.status === 'ready' ? undefined : new Promise<void>((r) => pub.once('ready', () => r())),
+  ]);
+  // 끊겼다가 다시 이어지면 그 사이 놓친 위치·접속 상태를 서로 다시 맞춘다
+  sub.on('ready', () => {
+    warned = false;
+    setTimeout(onRelink, 300);
+  });
+  return {
+    send(frame) {
+      batch.push(frame);
+      timer ??= setTimeout(flush, 5);
+    },
+  };
 }
 
 // ───────── 작업 프로세스 쪽

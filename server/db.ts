@@ -1,64 +1,80 @@
-// 저장소. 여러 작업 프로세스가 같은 SQLite 파일을 함께 쓴다(WAL: 읽기는 동시에, 쓰기는 차례로).
+// 저장소. 모든 작업 프로세스(서버가 여러 대면 모든 서버)가 같은 DB 를 함께 쓴다.
 // 프로세스끼리 맞춰야 하는 상태(누가 접속 중인지, 통화, 인증번호)도 여기에 둔다 — 어느 프로세스가 받아도 같은 답을 하도록.
-import Database from 'better-sqlite3';
-import cluster from 'node:cluster';
+// 실제로 DB 에 묻는 방법은 sql/ 에 있다: 기본은 SQLite 파일 하나, DATABASE_URL 을 주면 PostgreSQL.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, TTL_MS, UPLOAD_DIR } from './config';
-import type { AdminUser, CallKind, Friend, Me, Message, MessageKind, PublicUser, Room } from '../shared/types';
-import { LEGAL_VERSION } from '../shared/types';
+import { DATABASE_URL, DATA_DIR, NODE_NAME, PG_POOL, SESSION_KEEP_MS, TTL_MS } from './config';
+import { slots, type Conn, type Driver, type Param } from './sql/driver';
+import { openSqlite } from './sql/sqlite';
+import { HISTORY_PAGE, INTERESTS, LEGAL_VERSION } from '../shared/types';
+import type {
+  AdminError,
+  AdminUser,
+  CallKind,
+  Device,
+  Friend,
+  GroupMember,
+  Me,
+  Message,
+  MessageKind,
+  NearbyGroup,
+  NotifyPrefs,
+  PublicUser,
+  Room,
+  RoomPatch,
+  Visibility,
+} from '../shared/types';
 
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true });
 
-const dbFile = path.join(DATA_DIR, 'app.db');
+export const db: Driver = DATABASE_URL
+  ? (await import('./sql/postgres')).openPostgres(DATABASE_URL, PG_POOL)
+  : openSqlite(path.join(DATA_DIR, 'app.db'));
 
-export const db = new Database(dbFile);
-db.pragma('journal_mode = WAL');
-db.pragma('synchronous = NORMAL');
-db.pragma('foreign_keys = ON');
-db.pragma('busy_timeout = 5000');
-db.pragma('cache_size = -32000');
-
-/**
- * 쓰기 묶음은 시작할 때 쓰기 차례를 잡는다(BEGIN IMMEDIATE).
- * 읽고 나서 쓰는 묶음을 그냥 시작하면, 그 사이에 다른 프로세스가 쓴 경우 기다려 주지 않고 바로 "database is locked" 로 실패한다.
- */
-const tx = <A extends unknown[], R>(fn: (...args: A) => R): ((...args: A) => R) => db.transaction(fn).immediate as (...args: A) => R;
+const tx = db.tx.bind(db);
+const has = async (sql: string, ...params: Param[]) => !!(await db.get(sql, ...params));
+const count = async (sql: string, ...params: Param[]) => (await db.get<{ c: number }>(sql, ...params))?.c ?? 0;
 
 // ───────── 모아 쓰기
 // 접속 기록처럼 "곧 적히면 되는" 쓰기는 모았다가 한 번에 적는다.
 // 프로세스 여러 개가 한 줄씩 따로 쓰면 서로 차례를 기다리느라 요청 처리가 밀린다.
 
 interface Deferred {
-  run: () => void;
-  then?: () => void;
+  run: (c: Conn) => Promise<unknown>;
+  then?: () => unknown;
 }
 let deferred: Deferred[] = [];
-const runDeferred = tx((items: Deferred[]) => {
-  for (const it of items) it.run();
-});
+let flushing: Promise<void> | null = null;
 
 /** run 은 다음 묶음에서 실행된다. then 은 그 묶음이 적힌 뒤에 불린다 */
-export function later(run: () => void, then?: () => void): void {
+export function later(run: Deferred['run'], then?: Deferred['then']): void {
   deferred.push({ run, then });
 }
 
 /** 모아 둔 쓰기를 한 번에 적는다. 작업 프로세스가 짧은 간격으로 부른다 */
-export function flush(): void {
-  if (!deferred.length) return;
+export function flush(): Promise<void> {
+  // 앞 묶음이 아직 적히는 중이면 기다린다 — 같은 연결의 '접속'과 '끊김'이 뒤바뀌면 안 된다
+  if (flushing || !deferred.length) return flushing ?? Promise.resolve();
+  flushing = writeDeferred().finally(() => (flushing = null));
+  return flushing;
+}
+
+async function writeDeferred(): Promise<void> {
   const items = deferred;
   deferred = [];
   try {
-    runDeferred(items);
+    await tx(async (c) => {
+      for (const it of items) await it.run(c);
+    });
   } catch (e) {
-    if ((e as { code?: string }).code === 'SQLITE_BUSY') {
+    if (db.isBusy(e)) {
       deferred = items.concat(deferred); // 다른 프로세스가 오래 쓰는 중 — 다음에 다시
       return;
     }
     // 한 건이 잘못됐다 → 하나씩 적어서 잘못된 것만 버린다
     for (const it of items) {
       try {
-        it.run();
+        await it.run(db);
       } catch (err) {
         console.error('[모아 쓰기]', err);
         it.then = undefined;
@@ -67,231 +83,25 @@ export function flush(): void {
   }
   for (const it of items) {
     try {
-      it.then?.();
+      await it.then?.();
     } catch (err) {
       console.error('[모아 쓰기 뒤처리]', err);
     }
   }
 }
 
-// 구조 만들기·고치기는 한 프로세스(주 프로세스)만 한다
-if (!cluster.isWorker) migrate();
-
-function migrate() {
-  db.exec(`
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  phone_hash TEXT NOT NULL UNIQUE,
-  phone_tail TEXT NOT NULL,
-  nickname TEXT NOT NULL,
-  bio TEXT NOT NULL DEFAULT '',
-  avatar TEXT,
-  share_location INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL
-);
-
--- 로그인한 기기마다 한 줄. 한 사람이 여러 기기에서 쓸 수 있다.
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
-
--- 푸시 알림을 켠 기기
-CREATE TABLE IF NOT EXISTS push_subs (
-  endpoint TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  p256dh TEXT NOT NULL,
-  auth TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS push_subs_user ON push_subs(user_id);
-
--- 두 사람 사이의 대화방. user_a < user_b 로 정렬해 한 쌍에 방이 하나만 생기게 한다.
-CREATE TABLE IF NOT EXISTS rooms (
-  id TEXT PRIMARY KEY,
-  user_a TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  user_b TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_by TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  last_activity_at INTEGER NOT NULL,
-  a_spoke INTEGER NOT NULL DEFAULT 0,
-  b_spoke INTEGER NOT NULL DEFAULT 0,
-  a_read_at INTEGER NOT NULL DEFAULT 0,
-  b_read_at INTEGER NOT NULL DEFAULT 0,
-  UNIQUE (user_a, user_b)
-);
-CREATE INDEX IF NOT EXISTS rooms_b ON rooms(user_b);
-CREATE INDEX IF NOT EXISTS rooms_activity ON rooms(last_activity_at);
-
-CREATE TABLE IF NOT EXISTS messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-  sender_id TEXT NOT NULL,
-  body TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id, id);
-CREATE INDEX IF NOT EXISTS messages_created ON messages(created_at);
-
--- 친구는 24시간 규칙과 무관하게 남는다. 한 친구 관계에 줄이 둘(양방향).
-CREATE TABLE IF NOT EXISTS friends (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  friend_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (user_id, friend_id)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS friend_requests (
-  from_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  to_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (from_id, to_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS friend_requests_to ON friend_requests(to_id);
-
-CREATE TABLE IF NOT EXISTS blocks (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (user_id, blocked_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS blocks_blocked ON blocks(blocked_id);
-`);
-
-  const version = db.pragma('user_version', { simple: true }) as number;
-  if (version < 2) {
-    db.exec(`
-BEGIN;
-ALTER TABLE users ADD COLUMN birth_date TEXT;
-ALTER TABLE users ADD COLUMN consent_version TEXT;
-ALTER TABLE users ADD COLUMN suspended_until INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE users ADD COLUMN suspended_reason TEXT;
--- text: 글, image: 사진(body 는 파일 주소), call: 통화 기록(body 는 JSON)
-ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
-
--- 약관 동의 기록 (어느 문서의 어느 판에 언제 동의했는지)
-CREATE TABLE consents (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  doc TEXT NOT NULL,
-  version TEXT NOT NULL,
-  agreed_at INTEGER NOT NULL,
-  PRIMARY KEY (user_id, doc, version)
-) WITHOUT ROWID;
-
--- 신고. 대화는 24시간 뒤 사라지므로 신고 시점의 대화를 evidence 에 따로 담아 둔다.
--- 신고한 사람이나 당한 사람이 탈퇴해도 처리 기록은 남긴다(그래서 users 와 묶지 않는다).
-CREATE TABLE reports (
-  id TEXT PRIMARY KEY,
-  reporter_id TEXT NOT NULL,
-  target_id TEXT NOT NULL,
-  target_name TEXT NOT NULL,
-  reporter_name TEXT NOT NULL,
-  reason TEXT NOT NULL,
-  detail TEXT NOT NULL DEFAULT '',
-  evidence TEXT NOT NULL DEFAULT '[]',
-  status TEXT NOT NULL DEFAULT 'open',
-  action TEXT,
-  note TEXT,
-  created_at INTEGER NOT NULL,
-  resolved_at INTEGER,
-  resolved_by TEXT
-);
-CREATE INDEX reports_status ON reports(status, created_at);
-CREATE INDEX reports_target ON reports(target_id);
-
--- 새로 올라온 프로필 사진: 운영자가 훑어보고 문제 있는 것을 내린다
-CREATE TABLE photo_reviews (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  url TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  created_at INTEGER NOT NULL
-);
-CREATE INDEX photo_reviews_status ON photo_reviews(status, id);
-
--- 운영자가 추가한 금지어 (기본 목록은 코드에 있다)
-CREATE TABLE banned_words (
-  word TEXT PRIMARY KEY,
-  created_at INTEGER NOT NULL
-) WITHOUT ROWID;
-
--- 여기부터는 프로세스끼리 맞춰야 하는 잠깐 쓰는 상태. 서버를 켤 때 비운다.
-CREATE TABLE online (
-  socket_id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL,
-  worker INTEGER NOT NULL,
-  visible INTEGER NOT NULL DEFAULT 1
-) WITHOUT ROWID;
-CREATE INDEX online_user ON online(user_id);
-
-CREATE TABLE calls (
-  id TEXT PRIMARY KEY,
-  from_id TEXT NOT NULL,
-  to_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'ringing',
-  from_socket TEXT NOT NULL,
-  to_socket TEXT,
-  created_at INTEGER NOT NULL,
-  accepted_at INTEGER
-) WITHOUT ROWID;
--- 한 사람은 한 번에 한 통화만: user_id 가 기본 키라 두 번째 통화는 들어가지 못한다
-CREATE TABLE call_parties (
-  user_id TEXT PRIMARY KEY,
-  call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE
-) WITHOUT ROWID;
-
-CREATE TABLE auth_codes (
-  phone_hash TEXT PRIMARY KEY,
-  code_hash TEXT NOT NULL,
-  expires_at INTEGER NOT NULL,
-  sent_at INTEGER NOT NULL,
-  tries INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-CREATE TABLE auth_sends (key TEXT NOT NULL, at INTEGER NOT NULL);
-CREATE INDEX auth_sends_key ON auth_sends(key, at);
-CREATE TABLE auth_tickets (
-  ticket_hash TEXT PRIMARY KEY,
-  phone_hash TEXT NOT NULL,
-  phone_tail TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
-) WITHOUT ROWID;
-
--- 위치정보 수집·이용·제공 사실 확인자료: 누가 언제부터 언제까지 위치를 지도에 올렸는가 (위치 자체는 적지 않는다)
-CREATE TABLE location_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id TEXT NOT NULL,
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER
-);
-CREATE INDEX location_logs_started ON location_logs(started_at);
-
--- 작업 프로세스마다 5초에 한 번 적는 상태 (운영자 화면과 감시용)
-CREATE TABLE worker_stats (
-  slot INTEGER PRIMARY KEY,
-  pid INTEGER NOT NULL,
-  at INTEGER NOT NULL,
-  sockets INTEGER NOT NULL,
-  lag_ms REAL NOT NULL,
-  rss_mb REAL NOT NULL,
-  messages INTEGER NOT NULL,
-  started_at INTEGER NOT NULL
-) WITHOUT ROWID;
-
-PRAGMA user_version = 2;
-COMMIT;
-`);
-  }
-
+/** 이 서버가 꺼질 때 정리되지 못한 잠깐 쓰는 상태를 비운다. 서버를 켤 때 주 프로세스만 부른다 */
+export async function resetEphemeral(): Promise<void> {
+  await online.clearNode(NODE_NAME);
+  await db.run('DELETE FROM worker_stats WHERE node = $1', NODE_NAME);
+  // 통화와 위치 기록은 어느 서버의 것인지 적혀 있지 않다 → 이제 아무도 접속해 있지 않은 것만 닫는다
+  await db.run(
+    'DELETE FROM calls WHERE from_socket NOT IN (SELECT socket_id FROM online) AND (to_socket IS NULL OR to_socket NOT IN (SELECT socket_id FROM online))',
+  );
+  await db.run('UPDATE location_logs SET ended_at = $1 WHERE ended_at IS NULL AND user_id NOT IN (SELECT user_id FROM online)', Date.now());
 }
 
-/** 서버가 꺼질 때 정리되지 못한 잠깐 쓰는 상태를 비운다. 서버를 켤 때 주 프로세스만 부른다 */
-export function resetEphemeral(): void {
-  db.exec('DELETE FROM online; DELETE FROM calls; DELETE FROM worker_stats;');
-  db.prepare('UPDATE location_logs SET ended_at = ? WHERE ended_at IS NULL').run(Date.now());
-}
+export const ping = () => db.get('SELECT 1 AS ok');
 
 // ───────── 사용자
 
@@ -302,7 +112,11 @@ interface UserRow {
   nickname: string;
   bio: string;
   avatar: string | null;
-  share_location: number;
+  visibility: Visibility;
+  tags: string;
+  status: string;
+  status_until: number;
+  notify: string;
   birth_date: string | null;
   consent_version: string | null;
   suspended_until: number;
@@ -310,237 +124,46 @@ interface UserRow {
   created_at: number;
 }
 
-interface RoomRow {
-  id: string;
-  user_a: string;
-  user_b: string;
-  created_by: string;
-  created_at: number;
-  last_activity_at: number;
-  a_spoke: number;
-  b_spoke: number;
-  a_read_at: number;
-  b_read_at: number;
-}
-
-interface MessageRow {
-  id: number;
-  room_id: string;
-  sender_id: string;
-  body: string;
-  kind: MessageKind;
-  created_at: number;
-}
-
 /** 운영자 번호(환경 변수)의 해시. auth 가 시작할 때 채운다 */
 export const adminPhoneHashes = new Set<string>();
 
-const toPublic = (r: UserRow): PublicUser => ({ id: r.id, nickname: r.nickname, bio: r.bio, avatar: r.avatar });
+function parse<T>(json: string | null | undefined, fallback: T): T {
+  try {
+    return json ? (JSON.parse(json) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+const toPublic = (r: Pick<UserRow, 'id' | 'nickname' | 'bio' | 'avatar' | 'tags' | 'status' | 'status_until'>): PublicUser => {
+  const live = r.status_until > Date.now();
+  return {
+    id: r.id,
+    nickname: r.nickname,
+    bio: r.bio,
+    avatar: r.avatar,
+    tags: parse<string[]>(r.tags, []).filter((t) => (INTERESTS as readonly string[]).includes(t)),
+    status: live ? r.status : '',
+    statusUntil: live ? r.status_until : 0,
+  };
+};
+
+const toNotify = (json: string): NotifyPrefs => {
+  const p = parse<Partial<NotifyPrefs>>(json, {});
+  return { preview: p.preview !== false, quiet: { on: false, from: 23 * 60, to: 7 * 60, tz: 'Asia/Seoul', ...p.quiet } };
+};
+
 const toMe = (r: UserRow): Me => ({
   ...toPublic(r),
-  shareLocation: !!r.share_location,
+  visibility: r.visibility,
+  notify: toNotify(r.notify),
   phoneTail: r.phone_tail,
   needsConsent: r.consent_version !== LEGAL_VERSION,
   needsBirthDate: !r.birth_date,
   isAdmin: adminPhoneHashes.has(r.phone_hash),
 });
-const toMessage = (r: MessageRow): Message => ({
-  id: r.id,
-  roomId: r.room_id,
-  senderId: r.sender_id,
-  kind: r.kind,
-  body: r.body,
-  createdAt: r.created_at,
-});
 
-const q = {
-  insertUser: db.prepare(
-    'INSERT INTO users (id, phone_hash, phone_tail, nickname, birth_date, consent_version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ),
-  userByToken: db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?'),
-  userIdByPhone: db.prepare('SELECT id FROM users WHERE phone_hash = ?'),
-  userById: db.prepare('SELECT * FROM users WHERE id = ?'),
-  updateUser: db.prepare('UPDATE users SET nickname = ?, bio = ?, avatar = ?, share_location = ? WHERE id = ?'),
-  setConsent: db.prepare('UPDATE users SET consent_version = ?, birth_date = COALESCE(?, birth_date) WHERE id = ?'),
-  insertConsent: db.prepare('INSERT OR IGNORE INTO consents (user_id, doc, version, agreed_at) VALUES (?, ?, ?, ?)'),
-  setSuspended: db.prepare('UPDATE users SET suspended_until = ?, suspended_reason = ? WHERE id = ?'),
-  clearAvatar: db.prepare('UPDATE users SET avatar = NULL WHERE id = ? AND avatar = ?'),
-  deleteUser: db.prepare('DELETE FROM users WHERE id = ?'),
-  countUsers: db.prepare('SELECT COUNT(*) AS c FROM users'),
-  countSuspended: db.prepare('SELECT COUNT(*) AS c FROM users WHERE suspended_until > ?'),
-  searchUsers: db.prepare(
-    `SELECT * FROM users WHERE nickname LIKE @like ESCAPE '\\' OR phone_tail = @tail OR id = @id
-     ORDER BY created_at DESC LIMIT 40`,
-  ),
-  recentUsers: db.prepare('SELECT * FROM users ORDER BY created_at DESC LIMIT 40'),
-
-  insertSession: db.prepare('INSERT INTO sessions (token_hash, user_id, created_at) VALUES (?, ?, ?)'),
-  deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
-
-  upsertPushSub: db.prepare(
-    `INSERT INTO push_subs (endpoint, user_id, p256dh, auth, created_at) VALUES (@endpoint, @userId, @p256dh, @auth, @now)
-     ON CONFLICT(endpoint) DO UPDATE SET user_id = @userId, p256dh = @p256dh, auth = @auth`,
-  ),
-  deletePushSub: db.prepare('DELETE FROM push_subs WHERE endpoint = ?'),
-  deletePushSubOf: db.prepare('DELETE FROM push_subs WHERE endpoint = ? AND user_id = ?'),
-  pushSubsOf: db.prepare('SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = ?'),
-
-  roomByPair: db.prepare('SELECT * FROM rooms WHERE user_a = ? AND user_b = ?'),
-  roomById: db.prepare('SELECT * FROM rooms WHERE id = ?'),
-  insertRoom: db.prepare(
-    'INSERT INTO rooms (id, user_a, user_b, created_by, created_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?)',
-  ),
-  roomsOf: db.prepare('SELECT * FROM rooms WHERE user_a = @x OR user_b = @x ORDER BY last_activity_at DESC'),
-  deleteRoom: db.prepare('DELETE FROM rooms WHERE id = ?'),
-  expiredRooms: db.prepare('SELECT * FROM rooms WHERE last_activity_at < ?'),
-  touchRoomA: db.prepare('UPDATE rooms SET last_activity_at = @x, a_spoke = MAX(a_spoke, @spoke), a_read_at = @x WHERE id = @y'),
-  touchRoomB: db.prepare('UPDATE rooms SET last_activity_at = @x, b_spoke = MAX(b_spoke, @spoke), b_read_at = @x WHERE id = @y'),
-  readA: db.prepare('UPDATE rooms SET a_read_at = ? WHERE id = ?'),
-  readB: db.prepare('UPDATE rooms SET b_read_at = ? WHERE id = ?'),
-
-  insertMessage: db.prepare('INSERT INTO messages (room_id, sender_id, kind, body, created_at) VALUES (?, ?, ?, ?, ?)'),
-  lastMessage: db.prepare('SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 1'),
-  unread: db.prepare('SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND sender_id != ? AND created_at > ?'),
-  history: db.prepare(
-    'SELECT * FROM (SELECT * FROM messages WHERE room_id = ? AND created_at >= ? ORDER BY id DESC LIMIT 500) ORDER BY id ASC',
-  ),
-  latest: db.prepare('SELECT * FROM (SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC'),
-  expiredImages: db.prepare("SELECT body FROM messages WHERE created_at < ? AND kind = 'image'"),
-  purgeMessages: db.prepare('DELETE FROM messages WHERE created_at < ?'),
-
-  friendsOf: db.prepare(
-    `SELECT u.*, f.created_at AS since FROM friends f JOIN users u ON u.id = f.friend_id
-     WHERE f.user_id = ? ORDER BY u.nickname COLLATE NOCASE`,
-  ),
-  isFriend: db.prepare('SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ?'),
-  insertFriend: db.prepare('INSERT OR IGNORE INTO friends (user_id, friend_id, created_at) VALUES (?, ?, ?)'),
-  deleteFriend: db.prepare('DELETE FROM friends WHERE user_id = ? AND friend_id = ?'),
-
-  requestsIn: db.prepare(
-    `SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.from_id WHERE r.to_id = ? ORDER BY r.created_at DESC`,
-  ),
-  requestsOut: db.prepare('SELECT to_id FROM friend_requests WHERE from_id = ?'),
-  hasRequest: db.prepare('SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?'),
-  insertRequest: db.prepare('INSERT OR IGNORE INTO friend_requests (from_id, to_id, created_at) VALUES (?, ?, ?)'),
-  deleteRequest: db.prepare('DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?'),
-
-  blockedBy: db.prepare(
-    `SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.user_id = ? ORDER BY b.created_at DESC`,
-  ),
-  hiddenIds: db.prepare(
-    'SELECT blocked_id AS id FROM blocks WHERE user_id = @x UNION SELECT user_id AS id FROM blocks WHERE blocked_id = @x',
-  ),
-  isBlockedEither: db.prepare(
-    'SELECT 1 FROM blocks WHERE (user_id = @x AND blocked_id = @y) OR (user_id = @y AND blocked_id = @x)',
-  ),
-  insertBlock: db.prepare('INSERT OR IGNORE INTO blocks (user_id, blocked_id, created_at) VALUES (?, ?, ?)'),
-  deleteBlock: db.prepare('DELETE FROM blocks WHERE user_id = ? AND blocked_id = ?'),
-
-  // 접속 상태나 프로필 변경을 알려 줄 상대: 친구와 대화방 상대
-  peersOf: db.prepare(
-    `SELECT friend_id AS id FROM friends WHERE user_id = @x
-     UNION SELECT user_b AS id FROM rooms WHERE user_a = @x
-     UNION SELECT user_a AS id FROM rooms WHERE user_b = @x`,
-  ),
-  onlinePeersOf: db.prepare(
-    `SELECT DISTINCT o.user_id AS id FROM online o WHERE o.user_id IN (
-       SELECT friend_id FROM friends WHERE user_id = @x
-       UNION SELECT user_b FROM rooms WHERE user_a = @x
-       UNION SELECT user_a FROM rooms WHERE user_b = @x)`,
-  ),
-
-  // 접속 상태
-  onlineAdd: db.prepare('INSERT OR REPLACE INTO online (socket_id, user_id, worker, visible) VALUES (?, ?, ?, 1)'),
-  onlineRemove: db.prepare('DELETE FROM online WHERE socket_id = ?'),
-  onlineVisible: db.prepare('UPDATE online SET visible = ? WHERE socket_id = ?'),
-  isOnline: db.prepare('SELECT 1 FROM online WHERE user_id = ? LIMIT 1'),
-  isWatching: db.prepare('SELECT 1 FROM online WHERE user_id = ? AND visible = 1 LIMIT 1'),
-  onlineCount: db.prepare('SELECT COUNT(DISTINCT user_id) AS users, COUNT(*) AS sockets FROM online'),
-  onlineClearWorker: db.prepare('DELETE FROM online WHERE worker = ? RETURNING socket_id, user_id'),
-  onlineCountOf: db.prepare('SELECT COUNT(*) AS c FROM online WHERE user_id = ?'),
-
-  // 통화
-  callBusy: db.prepare('SELECT user_id FROM call_parties WHERE user_id IN (?, ?)'),
-  callInsert: db.prepare(
-    "INSERT INTO calls (id, from_id, to_id, kind, state, from_socket, created_at) VALUES (@id, @from, @to, @kind, 'ringing', @fromSocket, @now)",
-  ),
-  callParty: db.prepare('INSERT INTO call_parties (user_id, call_id) VALUES (?, ?)'),
-  callGet: db.prepare('SELECT * FROM calls WHERE id = ?'),
-  callAccept: db.prepare(
-    "UPDATE calls SET state = 'active', to_socket = ?, accepted_at = ? WHERE id = ? AND state = 'ringing'",
-  ),
-  callEnd: db.prepare('DELETE FROM calls WHERE id = ? RETURNING *'),
-  callEndRinging: db.prepare("DELETE FROM calls WHERE id = ? AND state = 'ringing' RETURNING *"),
-  callsOfSocket: db.prepare('SELECT * FROM calls WHERE from_socket = @s OR to_socket = @s'),
-  callRingingFor: db.prepare("SELECT * FROM calls WHERE to_id = ? AND state = 'ringing'"),
-  callOfUser: db.prepare('SELECT c.* FROM call_parties p JOIN calls c ON c.id = p.call_id WHERE p.user_id = ?'),
-  callsStale: db.prepare("SELECT * FROM calls WHERE state = 'ringing' AND created_at < ?"),
-
-  // 인증번호
-  codeGet: db.prepare('SELECT * FROM auth_codes WHERE phone_hash = ?'),
-  codePut: db.prepare(
-    'INSERT OR REPLACE INTO auth_codes (phone_hash, code_hash, expires_at, sent_at, tries) VALUES (?, ?, ?, ?, 0)',
-  ),
-  codeTry: db.prepare('UPDATE auth_codes SET tries = tries + 1 WHERE phone_hash = ?'),
-  codeDelete: db.prepare('DELETE FROM auth_codes WHERE phone_hash = ?'),
-  sendCount: db.prepare('SELECT COUNT(*) AS c FROM auth_sends WHERE key = ? AND at > ?'),
-  sendAdd: db.prepare('INSERT INTO auth_sends (key, at) VALUES (?, ?)'),
-  ticketPut: db.prepare('INSERT INTO auth_tickets (ticket_hash, phone_hash, phone_tail, expires_at) VALUES (?, ?, ?, ?)'),
-  ticketGet: db.prepare('SELECT * FROM auth_tickets WHERE ticket_hash = ?'),
-  ticketDelete: db.prepare('DELETE FROM auth_tickets WHERE ticket_hash = ?'),
-  authSweep1: db.prepare('DELETE FROM auth_codes WHERE expires_at < ?'),
-  authSweep2: db.prepare('DELETE FROM auth_tickets WHERE expires_at < ?'),
-  authSweep3: db.prepare('DELETE FROM auth_sends WHERE at < ?'),
-
-  locStart: db.prepare('INSERT INTO location_logs (user_id, started_at) VALUES (?, ?)'),
-  locEnd: db.prepare('UPDATE location_logs SET ended_at = ? WHERE id = ?'),
-  locPurge: db.prepare('DELETE FROM location_logs WHERE started_at < ?'),
-  msgCountSince: db.prepare('SELECT COUNT(*) AS c FROM messages WHERE created_at > ?'),
-
-  // 신고와 사진 검수
-  reportInsert: db.prepare(
-    `INSERT INTO reports (id, reporter_id, target_id, reporter_name, target_name, reason, detail, evidence, created_at)
-     VALUES (@id, @reporterId, @targetId, @reporterName, @targetName, @reason, @detail, @evidence, @now)`,
-  ),
-  reportOpenBy: db.prepare("SELECT 1 FROM reports WHERE reporter_id = ? AND target_id = ? AND status = 'open'"),
-  reportCountBy: db.prepare('SELECT COUNT(*) AS c FROM reports WHERE reporter_id = ? AND created_at > ?'),
-  reportList: db.prepare(
-    `SELECT id, reporter_id, target_id, reporter_name, target_name, reason, detail, status, action, note, created_at, resolved_at
-     FROM reports WHERE status = ? ORDER BY created_at DESC LIMIT 100`,
-  ),
-  reportListDone: db.prepare(
-    `SELECT id, reporter_id, target_id, reporter_name, target_name, reason, detail, status, action, note, created_at, resolved_at
-     FROM reports WHERE status != 'open' ORDER BY resolved_at DESC LIMIT 100`,
-  ),
-  reportGet: db.prepare('SELECT * FROM reports WHERE id = ?'),
-  reportResolve: db.prepare(
-    "UPDATE reports SET status = ?, action = ?, note = ?, resolved_at = ?, resolved_by = ? WHERE id = ? AND status = 'open'",
-  ),
-  reportCountOpen: db.prepare("SELECT COUNT(*) AS c FROM reports WHERE status = 'open'"),
-  reportCountTarget: db.prepare('SELECT COUNT(*) AS c FROM reports WHERE target_id = ?'),
-  reportsOld: db.prepare("SELECT id FROM reports WHERE status != 'open' AND resolved_at < ?"),
-  reportDelete: db.prepare('DELETE FROM reports WHERE id = ?'),
-
-  photoAdd: db.prepare('INSERT INTO photo_reviews (user_id, url, created_at) VALUES (?, ?, ?)'),
-  photoPending: db.prepare(
-    `SELECT p.id, p.url, p.created_at, u.id AS user_id, u.nickname FROM photo_reviews p JOIN users u ON u.id = p.user_id
-     WHERE p.status = 'pending' ORDER BY p.id DESC LIMIT 60`,
-  ),
-  photoGet: db.prepare('SELECT * FROM photo_reviews WHERE id = ?'),
-  photoSet: db.prepare('UPDATE photo_reviews SET status = ? WHERE id = ?'),
-  photoCountPending: db.prepare("SELECT COUNT(*) AS c FROM photo_reviews WHERE status = 'pending'"),
-  photoSupersede: db.prepare("UPDATE photo_reviews SET status = 'replaced' WHERE user_id = ? AND status = 'pending'"),
-
-  words: db.prepare('SELECT word FROM banned_words ORDER BY word'),
-  wordAdd: db.prepare('INSERT OR IGNORE INTO banned_words (word, created_at) VALUES (?, ?)'),
-  wordRemove: db.prepare('DELETE FROM banned_words WHERE word = ?'),
-
-  statPut: db.prepare(
-    `INSERT OR REPLACE INTO worker_stats (slot, pid, at, sockets, lag_ms, rss_mb, messages, started_at)
-     VALUES (@slot, @pid, @at, @sockets, @lagMs, @rssMb, @messages, @startedAt)`,
-  ),
-  statAll: db.prepare('SELECT * FROM worker_stats WHERE at > ? ORDER BY slot'),
-};
+const userRow = (id: string) => db.get<UserRow>('SELECT * FROM users WHERE id = $1', id);
 
 export interface NewUser {
   id: string;
@@ -552,45 +175,133 @@ export interface NewUser {
 
 const CONSENT_DOCS = ['terms', 'privacy', 'location', 'age14'] as const;
 
-export const createUser = tx((u: NewUser): Me => {
+async function insertConsents(c: Conn, userId: string, now: number) {
+  for (const doc of CONSENT_DOCS) {
+    await c.run('INSERT INTO consents (user_id, doc, version, agreed_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING', userId, doc, LEGAL_VERSION, now);
+  }
+}
+
+export async function createUser(u: NewUser): Promise<void> {
   const now = Date.now();
-  q.insertUser.run(u.id, u.phoneHash, u.phoneTail, u.nickname, u.birthDate, LEGAL_VERSION, now);
-  for (const doc of CONSENT_DOCS) q.insertConsent.run(u.id, doc, LEGAL_VERSION, now);
-  return getMe(u.id)!;
-});
+  await tx(async (c) => {
+    await c.run(
+      'INSERT INTO users (id, phone_hash, phone_tail, nickname, birth_date, consent_version, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      u.id, u.phoneHash, u.phoneTail, u.nickname, u.birthDate, LEGAL_VERSION, now,
+    );
+    await insertConsents(c, u.id, now);
+  });
+}
 
 /** 약관이 바뀌었거나 예전에 가입한 사람이 다시 동의할 때 */
-export const recordConsent = tx((userId: string, birthDate: string | null): void => {
-  const now = Date.now();
-  q.setConsent.run(LEGAL_VERSION, birthDate, userId);
-  for (const doc of CONSENT_DOCS) q.insertConsent.run(userId, doc, LEGAL_VERSION, now);
-});
-
-export function getUserIdByPhone(phoneHash: string): string | null {
-  return (q.userIdByPhone.get(phoneHash) as { id: string } | undefined)?.id ?? null;
+export async function recordConsent(userId: string, birthDate: string | null): Promise<void> {
+  await tx(async (c) => {
+    await c.run('UPDATE users SET consent_version = $1, birth_date = COALESCE($2, birth_date) WHERE id = $3', LEGAL_VERSION, birthDate, userId);
+    await insertConsents(c, userId, Date.now());
+  });
 }
 
-export function createSession(tokenHash: string, userId: string): void {
-  q.insertSession.run(tokenHash, userId, Date.now());
-}
-
-export function deleteSession(tokenHash: string): void {
-  q.deleteSession.run(tokenHash);
-}
+export const getUserIdByPhone = async (phoneHash: string): Promise<string | null> =>
+  (await db.get<{ id: string }>('SELECT id FROM users WHERE phone_hash = $1', phoneHash))?.id ?? null;
 
 export interface Suspension {
   until: number;
   reason: string;
 }
 
-export function getSuspension(userId: string): Suspension | null {
-  const r = q.userById.get(userId) as UserRow | undefined;
-  return r && r.suspended_until > Date.now() ? { until: r.suspended_until, reason: r.suspended_reason ?? '' } : null;
+const toSuspension = (r: UserRow | undefined): Suspension | null =>
+  r && r.suspended_until > Date.now() ? { until: r.suspended_until, reason: r.suspended_reason ?? '' } : null;
+
+export const getSuspension = async (userId: string) => toSuspension(await userRow(userId));
+
+export const setSuspension = (userId: string, until: number, reason: string | null) =>
+  db.run('UPDATE users SET suspended_until = $1, suspended_reason = $2 WHERE id = $3', until, reason, userId);
+
+export async function getMe(id: string): Promise<Me | null> {
+  const r = await userRow(id);
+  return r ? toMe(r) : null;
 }
 
-export function setSuspension(userId: string, until: number, reason: string | null): void {
-  q.setSuspended.run(until, reason, userId);
+export async function getPublicUser(id: string): Promise<PublicUser | null> {
+  const r = await userRow(id);
+  return r ? toPublic(r) : null;
 }
+
+export async function getPublicUsers(ids: string[]): Promise<PublicUser[]> {
+  if (!ids.length) return [];
+  return (await db.all<UserRow>(`SELECT * FROM users WHERE id IN (${slots(ids.length)})`, ...ids)).map(toPublic);
+}
+
+export const saveUser = (me: Me) =>
+  db.run(
+    'UPDATE users SET nickname = $1, bio = $2, avatar = $3, visibility = $4, tags = $5, status = $6, status_until = $7, notify = $8 WHERE id = $9',
+    me.nickname, me.bio, me.avatar, me.visibility, JSON.stringify(me.tags), me.status, me.statusUntil, JSON.stringify(me.notify), me.id,
+  );
+
+export interface DeletedUser {
+  /** 함께 사라진 두 사람 대화방 */
+  rooms: { id: string; members: string[] }[];
+  /** 나가게 된 단체방 */
+  groups: string[];
+  /** 함께 지울 사진·음성 파일 주소 */
+  files: string[];
+}
+
+/** 대화방·대화·친구·요청·차단·동의 기록이 함께 지워진다 */
+export async function deleteUser(id: string): Promise<DeletedUser> {
+  return tx(async (c) => {
+    const mine = await c.all<{ id: string; kind: string }>('SELECT r.id, r.kind FROM rooms r JOIN room_members m ON m.room_id = r.id WHERE m.user_id = $1', id);
+    const direct = mine.filter((r) => r.kind === 'direct').map((r) => r.id);
+    const groups = mine.filter((r) => r.kind === 'group').map((r) => r.id);
+    const out: DeletedUser = { rooms: [], groups, files: [] };
+    for (const roomId of direct) {
+      out.rooms.push({ id: roomId, members: (await c.all<{ user_id: string }>('SELECT user_id FROM room_members WHERE room_id = $1', roomId)).map((m) => m.user_id) });
+      out.files.push(...(await filesIn(c, roomId)));
+      await c.run('DELETE FROM rooms WHERE id = $1', roomId);
+    }
+    for (const roomId of groups) {
+      const sent = await c.all<{ body: string }>("DELETE FROM messages WHERE room_id = $1 AND sender_id = $2 RETURNING body, kind", roomId, id);
+      out.files.push(...sent.map((m) => m.body).filter((b) => b.startsWith('/uploads/')));
+      await dropMember(c, roomId, id);
+    }
+    await c.run('DELETE FROM users WHERE id = $1', id);
+    return out;
+  });
+}
+
+// ───────── 로그인한 기기
+
+export const createSession = (tokenHash: string, id: string, userId: string, device: string) => {
+  const now = Date.now();
+  return db.run('INSERT INTO sessions (token_hash, id, user_id, device, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6)', tokenHash, id, userId, device, now, now);
+};
+
+/** 열쇠의 주인과 정지 여부. 오래 쓰지 않아 만료된 열쇠는 없는 것으로 친다 */
+export async function getSession(tokenHash: string): Promise<{ me: Me; sessionId: string; suspended: Suspension | null } | null> {
+  const r = await db.get<UserRow & { session_id: string }>(
+    'SELECT u.*, s.id AS session_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.last_seen_at > $2',
+    tokenHash, Date.now() - SESSION_KEEP_MS,
+  );
+  return r ? { me: toMe(r), sessionId: r.session_id, suspended: toSuspension(r) } : null;
+}
+
+export const sessions = {
+  /** 마지막으로 쓴 시각을 적는다. 이름을 모르던 기기(예전에 로그인한 기기)면 이름도 채운다 */
+  touch: (c: Conn, id: string, device = '') =>
+    c.run("UPDATE sessions SET last_seen_at = $1, device = CASE WHEN device = '' THEN $2 ELSE device END WHERE id = $3", Date.now(), device, id),
+  list: async (userId: string, current: string): Promise<Device[]> =>
+    (await db.all('SELECT id, device, created_at, last_seen_at FROM sessions WHERE user_id = $1 AND last_seen_at > $2 ORDER BY last_seen_at DESC', userId, Date.now() - SESSION_KEEP_MS))
+      .map((r) => ({ id: r.id, name: r.device || '알 수 없는 기기', current: r.id === current, createdAt: r.created_at, lastSeenAt: r.last_seen_at }))
+      .sort((a, b) => Number(b.current) - Number(a.current)),
+  /** 그 기기의 로그인과 푸시 구독을 함께 지운다. 지운 기기의 번호를 돌려준다 */
+  remove: (userId: string, ids: string[]): Promise<string[]> =>
+    tx(async (c) => {
+      if (!ids.length) return [];
+      const gone = await c.all<{ id: string }>(`DELETE FROM sessions WHERE user_id = $1 AND id IN (${slots(ids.length, 2)}) RETURNING id`, userId, ...ids);
+      if (gone.length) await c.run(`DELETE FROM push_subs WHERE session_id IN (${slots(gone.length)})`, ...gone.map((g) => g.id));
+      return gone.map((g) => g.id);
+    }),
+  purge: () => db.run('DELETE FROM sessions WHERE last_seen_at < $1', Date.now() - SESSION_KEEP_MS),
+};
 
 // ───────── 푸시 알림 구독
 
@@ -601,262 +312,558 @@ export interface PushSub {
 }
 
 /** 같은 기기에 다른 사람이 로그인하면 그 기기의 알림은 새 사람 것이 된다 */
-export function savePushSub(userId: string, sub: PushSub): void {
-  q.upsertPushSub.run({ ...sub, userId, now: Date.now() });
-}
+export const savePushSub = (userId: string, sessionId: string, sub: PushSub) =>
+  db.run(
+    `INSERT INTO push_subs (endpoint, user_id, session_id, p256dh, auth, created_at) VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, session_id = excluded.session_id, p256dh = excluded.p256dh, auth = excluded.auth`,
+    sub.endpoint, userId, sessionId, sub.p256dh, sub.auth, Date.now(),
+  );
 
-export function deletePushSub(endpoint: string, userId?: string): void {
-  if (userId) q.deletePushSubOf.run(endpoint, userId);
-  else q.deletePushSub.run(endpoint);
-}
+export const deletePushSub = (endpoint: string, userId?: string) =>
+  userId
+    ? db.run('DELETE FROM push_subs WHERE endpoint = $1 AND user_id = $2', endpoint, userId)
+    : db.run('DELETE FROM push_subs WHERE endpoint = $1', endpoint);
 
-export function listPushSubs(userId: string): PushSub[] {
-  return q.pushSubsOf.all(userId) as PushSub[];
-}
+export const listPushSubs = (userId: string) => db.all<PushSub>('SELECT endpoint, p256dh, auth FROM push_subs WHERE user_id = $1', userId);
 
-export function getMeByToken(tokenHash: string): Me | null {
-  const r = q.userByToken.get(tokenHash) as UserRow | undefined;
-  return r ? toMe(r) : null;
-}
+export const getNotify = async (userId: string): Promise<NotifyPrefs> =>
+  toNotify((await db.get<{ notify: string }>('SELECT notify FROM users WHERE id = $1', userId))?.notify ?? '{}');
 
-export function getMe(id: string): Me | null {
-  const r = q.userById.get(id) as UserRow | undefined;
-  return r ? toMe(r) : null;
-}
+/** 이 대화방의 알림을 껐는가 */
+export const isMuted = (roomId: string, userId: string) => has('SELECT 1 AS x FROM room_members WHERE room_id = $1 AND user_id = $2 AND muted = 1', roomId, userId);
 
-export function getPublicUser(id: string): PublicUser | null {
-  const r = q.userById.get(id) as UserRow | undefined;
-  return r ? toPublic(r) : null;
-}
-
-export function saveUser(me: Pick<Me, 'id' | 'nickname' | 'bio' | 'avatar' | 'shareLocation'>): void {
-  q.updateUser.run(me.nickname, me.bio, me.avatar, me.shareLocation ? 1 : 0, me.id);
-}
-
-export function deleteUser(id: string): void {
-  q.deleteUser.run(id);
-}
+/** 푸시를 보낼 사람들: 그 방에 있고, 알림을 끄지 않았고, 앱을 보고 있지 않고, 알림을 켠 기기가 있는 사람 */
+export const pushTargets = async (roomId: string, exceptId: string): Promise<string[]> =>
+  (
+    await db.all<{ id: string }>(
+      `SELECT m.user_id AS id FROM room_members m WHERE m.room_id = $1 AND m.user_id <> $2 AND m.muted = 0
+         AND NOT EXISTS (SELECT 1 FROM online o WHERE o.user_id = m.user_id AND o.visible = 1)
+         AND EXISTS (SELECT 1 FROM push_subs p WHERE p.user_id = m.user_id)`,
+      roomId, exceptId,
+    )
+  ).map((r) => r.id);
 
 // ───────── 대화방과 대화
 
-const pair = (x: string, y: string): [string, string] => (x < y ? [x, y] : [y, x]);
+const COUNTED = "x.kind NOT IN ('system', 'deleted')";
 
-function roomFor(row: RoomRow, viewerId: string): Room | null {
-  const isA = row.user_a === viewerId;
-  const peer = getPublicUser(isA ? row.user_b : row.user_a);
-  if (!peer) return null;
-  const last = q.lastMessage.get(row.id) as MessageRow | undefined;
-  const myRead = isA ? row.a_read_at : row.b_read_at;
-  const unread = (q.unread.get(row.id, viewerId, myRead) as { c: number }).c;
-  return {
-    id: row.id,
-    peer,
-    createdAt: row.created_at,
-    lastActivityAt: row.last_activity_at,
-    expiresAt: row.last_activity_at + TTL_MS,
-    lastMessage: last ? toMessage(last) : null,
-    unread,
-    canFriend: !!row.a_spoke && !!row.b_spoke,
-    peerReadAt: isA ? row.b_read_at : row.a_read_at,
-  };
+interface MessageRow {
+  id: number;
+  room_id: string;
+  sender_id: string;
+  body: string;
+  kind: MessageKind;
+  created_at: number;
+  client_id: string | null;
+  reply_to: number | null;
+  sec: number | null;
+  p_sender?: string | null;
+  p_kind?: MessageKind | null;
+  p_body?: string | null;
 }
 
-export interface RoomMembers {
+const toMessage = (r: MessageRow): Message => ({
+  id: r.id,
+  roomId: r.room_id,
+  senderId: r.sender_id,
+  kind: r.kind,
+  body: r.body,
+  createdAt: r.created_at,
+  ...(r.sec ? { sec: r.sec } : {}),
+  ...(r.client_id ? { clientId: r.client_id } : {}),
+  // 원래 메시지가 24시간이 지나 사라졌으면 지워진 것으로 보인다
+  ...(r.reply_to
+    ? { replyTo: { id: r.reply_to, senderId: r.p_sender ?? '', kind: r.p_kind ?? 'deleted', body: r.p_kind === 'text' ? [...(r.p_body ?? '')].slice(0, 80).join('') : '' } }
+    : {}),
+});
+
+const MESSAGE_SELECT = `SELECT m.*, p.sender_id AS p_sender, p.kind AS p_kind, p.body AS p_body FROM messages m LEFT JOIN messages p ON p.id = m.reply_to`;
+
+async function withReactions(c: Conn, list: Message[]): Promise<Message[]> {
+  if (!list.length) return list;
+  const rows = await c.all<{ message_id: number; user_id: string; emoji: string }>(
+    `SELECT message_id, user_id, emoji FROM reactions WHERE message_id IN (${slots(list.length)}) ORDER BY created_at`,
+    ...list.map((m) => m.id),
+  );
+  if (!rows.length) return list;
+  const byId = new Map(list.map((m) => [m.id, m]));
+  for (const r of rows) {
+    const m = byId.get(r.message_id)!;
+    ((m.reactions ??= {})[r.emoji] ??= []).push(r.user_id);
+  }
+  return list;
+}
+
+const pairKey = (x: string, y: string) => (x < y ? `${x}:${y}` : `${y}:${x}`);
+
+export interface RoomInfo {
   id: string;
-  a: string;
-  b: string;
+  kind: 'direct' | 'group';
+  title: string;
+  ownerId: string | null;
+  members: string[];
+  /** 두 사람이 모두 한 번 이상 말했는가 (두 사람 대화방만) */
   canFriend: boolean;
 }
 
-const members = (row: RoomRow): RoomMembers => ({
-  id: row.id,
-  a: row.user_a,
-  b: row.user_b,
-  canFriend: !!row.a_spoke && !!row.b_spoke,
-});
-
-export function getRoomMembers(roomId: string): RoomMembers | null {
-  const row = q.roomById.get(roomId) as RoomRow | undefined;
-  return row ? members(row) : null;
+interface InfoRow {
+  id: string;
+  kind: 'direct' | 'group';
+  title: string;
+  owner_id: string | null;
+  user_id: string;
+  spoke: number;
 }
 
-export function getRoomBetween(x: string, y: string): RoomMembers | null {
-  const row = q.roomByPair.get(...pair(x, y)) as RoomRow | undefined;
-  return row ? members(row) : null;
+function toInfo(rows: InfoRow[]): RoomInfo | null {
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: r.id,
+    kind: r.kind,
+    title: r.title,
+    ownerId: r.owner_id,
+    members: rows.map((m) => m.user_id),
+    canFriend: r.kind === 'direct' && rows.length === 2 && rows.every((m) => !!m.spoke),
+  };
 }
 
-export function getRoom(roomId: string, viewerId: string): Room | null {
-  const row = q.roomById.get(roomId) as RoomRow | undefined;
-  if (!row || (row.user_a !== viewerId && row.user_b !== viewerId)) return null;
-  return roomFor(row, viewerId);
+const INFO = 'SELECT r.id, r.kind, r.title, r.owner_id, m.user_id, m.spoke FROM rooms r JOIN room_members m ON m.room_id = r.id';
+
+export const getRoomInfo = async (roomId: string, c: Conn = db) => toInfo(await c.all<InfoRow>(`${INFO} WHERE r.id = $1 ORDER BY m.joined_at, m.user_id`, roomId));
+
+export const getRoomBetween = async (x: string, y: string, c: Conn = db) => toInfo(await c.all<InfoRow>(`${INFO} WHERE r.pair_key = $1`, pairKey(x, y)));
+
+/** 그 방에 있는 사람인지만 가볍게 본다 (입력 중 표시처럼 잦은 일에) */
+export const roomMemberIds = async (roomId: string) =>
+  (await db.all<{ user_id: string }>('SELECT user_id FROM room_members WHERE room_id = $1', roomId)).map((r) => r.user_id);
+
+interface RoomViewRow {
+  id: string;
+  kind: 'direct' | 'group';
+  title: string;
+  owner_id: string | null;
+  created_by: string;
+  created_at: number;
+  last_activity_at: number;
+  my_spoke: number;
+  muted: number;
+  peer_spoke: number | null;
+  peer_read: number | null;
+  u_id: string | null;
+  nickname: string;
+  bio: string;
+  avatar: string | null;
+  tags: string;
+  status: string;
+  status_until: number;
+  members: number;
+  unread: number;
+  last_id: number | null;
 }
 
-/** 두 사람의 방을 찾거나 만든다 */
-export function ensureRoom(newId: string, me: string, peer: string): RoomMembers {
-  const [a, b] = pair(me, peer);
-  let row = q.roomByPair.get(a, b) as RoomRow | undefined;
-  if (!row) {
-    const now = Date.now();
-    // 두 프로세스가 동시에 만들려 해도 하나만 들어간다 (user_a, user_b 가 유일)
-    try {
-      q.insertRoom.run(newId, a, b, me, now, now);
-    } catch {
-      /* 방금 다른 쪽에서 만들었다 */
-    }
-    row = q.roomByPair.get(a, b) as RoomRow;
+async function roomViews(viewerId: string, roomId: string | null, c: Conn = db): Promise<Room[]> {
+  const rows = await c.all<RoomViewRow>(
+    `SELECT r.id, r.kind, r.title, r.owner_id, r.created_by, r.created_at, r.last_activity_at,
+       me.spoke AS my_spoke, me.muted, peer.spoke AS peer_spoke, peer.read_at AS peer_read,
+       u.id AS u_id, u.nickname, u.bio, u.avatar, u.tags, u.status, u.status_until,
+       (SELECT COUNT(*) FROM room_members n WHERE n.room_id = r.id) AS members,
+       (SELECT COUNT(*) FROM messages x WHERE x.room_id = r.id AND x.sender_id <> $1 AND x.created_at > me.read_at AND ${COUNTED}) AS unread,
+       (SELECT MAX(x.id) FROM messages x WHERE x.room_id = r.id AND x.created_at >= me.joined_at) AS last_id
+     FROM room_members me JOIN rooms r ON r.id = me.room_id
+     LEFT JOIN room_members peer ON r.kind = 'direct' AND peer.room_id = r.id AND peer.user_id <> me.user_id
+     LEFT JOIN users u ON u.id = peer.user_id
+     WHERE me.user_id = $1 ${roomId ? 'AND r.id = $2' : ''} ORDER BY r.last_activity_at DESC`,
+    ...(roomId ? [viewerId, roomId] : [viewerId]),
+  );
+  const lastIds = rows.map((r) => r.last_id).filter((x): x is number => x !== null);
+  const last = new Map<number, Message>();
+  if (lastIds.length) {
+    for (const m of await c.all<MessageRow>(`SELECT * FROM messages WHERE id IN (${slots(lastIds.length)})`, ...lastIds)) last.set(m.id, toMessage(m));
   }
-  return members(row);
+  return rows
+    .filter((r) => r.kind === 'group' || r.u_id)
+    .map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      peer: r.u_id ? toPublic({ ...r, id: r.u_id }) : null,
+      title: r.title,
+      memberCount: r.members,
+      ownerId: r.owner_id,
+      muted: !!r.muted,
+      createdAt: r.created_at,
+      lastActivityAt: r.last_activity_at,
+      expiresAt: r.last_activity_at + TTL_MS,
+      lastMessage: (r.last_id !== null && last.get(r.last_id)) || null,
+      unread: r.unread,
+      canFriend: r.kind === 'direct' && !!r.my_spoke && !!r.peer_spoke,
+      peerReadAt: r.peer_read ?? 0,
+      // 말이 한 번도 오가지 않은 방은 만든 사람에게만 보인다
+      _hidden: r.kind === 'direct' && r.last_id === null && r.created_by !== viewerId,
+    }))
+    .map(({ _hidden, ...room }) => (_hidden && !roomId ? null : room))
+    .filter((r): r is Room => r !== null);
 }
 
-export function openRoom(newId: string, me: string, peer: string): Room {
-  return getRoom(ensureRoom(newId, me, peer).id, me)!;
-}
+export const getRoom = async (roomId: string, viewerId: string) => (await roomViews(viewerId, roomId))[0] ?? null;
 
 /** 내가 만들었거나, 한 마디라도 오간 방만 목록에 보인다 (빈 방이 상대 목록에 쌓이지 않게) */
-export function listRooms(viewerId: string): Room[] {
-  const rows = q.roomsOf.all({ x: viewerId }) as RoomRow[];
-  const out: Room[] = [];
-  for (const row of rows) {
-    const room = roomFor(row, viewerId);
-    if (!room) continue;
-    if (room.lastMessage || row.created_by === viewerId) out.push(room);
-  }
-  return out;
+export const listRooms = (viewerId: string) => roomViews(viewerId, null);
+
+/** 두 사람의 방을 찾거나 만든다. 두 프로세스가 동시에 만들려 해도 하나만 생긴다 (pair_key 가 유일) */
+export function ensureRoom(newId: string, me: string, peer: string): Promise<RoomInfo> {
+  return tx(async (c) => {
+    const found = await getRoomBetween(me, peer, c);
+    if (found) return found;
+    const now = Date.now();
+    const made = await c.run(
+      "INSERT INTO rooms (id, kind, pair_key, created_by, created_at, last_activity_at) VALUES ($1, 'direct', $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+      newId, pairKey(me, peer), me, now, now,
+    );
+    if (made) {
+      for (const id of [me, peer]) await c.run('INSERT INTO room_members (room_id, user_id, joined_at) VALUES ($1, $2, $3)', newId, id, now);
+    }
+    return (await getRoomBetween(me, peer, c))!;
+  });
 }
 
-export function listRoomIds(userId: string): string[] {
-  return (q.roomsOf.all({ x: userId }) as RoomRow[]).map((r) => r.id);
+export interface Page {
+  messages: Message[];
+  /** 더 지난 대화가 있는가 */
+  more: boolean;
 }
 
-export function listMessages(roomId: string): Message[] {
-  return (q.history.all(roomId, Date.now() - TTL_MS) as MessageRow[]).map(toMessage);
+/** 지난 대화를 최근 것부터 한 쪽씩. 단체방은 들어온 뒤의 대화만 보인다. 차단한 사이의 말은 빠진다 */
+export async function listMessages(roomId: string, viewerId: string, before?: number, limit = HISTORY_PAGE): Promise<Page> {
+  const rows = await db.all<MessageRow>(
+    `${MESSAGE_SELECT} JOIN room_members me ON me.room_id = m.room_id AND me.user_id = $1
+     WHERE m.room_id = $2 AND m.created_at >= $3 AND m.created_at >= me.joined_at ${before ? 'AND m.id < $5' : ''}
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.user_id = $1 AND b.blocked_id = m.sender_id) OR (b.user_id = m.sender_id AND b.blocked_id = $1))
+     ORDER BY m.id DESC LIMIT $4`,
+    ...[viewerId, roomId, Date.now() - TTL_MS, limit + 1, ...(before ? [before] : [])],
+  );
+  const more = rows.length > limit;
+  return { messages: await withReactions(db, rows.slice(0, limit).reverse().map(toMessage)), more };
 }
 
-export function latestMessages(roomId: string, limit: number): Message[] {
-  return (q.latest.all(roomId, limit) as MessageRow[]).map(toMessage);
+/** 신고에 붙일 최근 대화 */
+export const latestMessages = async (roomId: string, limit: number, senderId?: string): Promise<Message[]> =>
+  (
+    await db.all<MessageRow>(
+      `SELECT * FROM messages WHERE room_id = $1 ${senderId ? 'AND sender_id = $3' : ''} ORDER BY id DESC LIMIT $2`,
+      ...(senderId ? [roomId, limit, senderId] : [roomId, limit]),
+    )
+  )
+    .reverse()
+    .map(toMessage);
+
+export async function getMessage(id: number): Promise<Message | null> {
+  const r = await db.get<MessageRow>(`${MESSAGE_SELECT} WHERE m.id = $1`, id);
+  return r ? (await withReactions(db, [toMessage(r)]))[0] : null;
 }
 
-/** 글·사진은 "말했다"로 치고(친구 추가 조건), 통화 기록은 치지 않는다 */
-export const addMessage = tx((room: RoomMembers, senderId: string, kind: MessageKind, body: string): Message => {
+export interface NewMessage {
+  kind: MessageKind;
+  body: string;
+  clientId?: string | null;
+  replyTo?: number | null;
+  sec?: number | null;
+}
+
+/** 이미 받은 메시지를 다시 보낸 것인가 (답이 돌아가기 전에 연결이 끊기면 기기는 같은 번호로 다시 보낸다) */
+export async function findByClientId(roomId: string, senderId: string, clientId: string): Promise<Message | null> {
+  const r = await db.get<MessageRow>(`${MESSAGE_SELECT} WHERE m.room_id = $1 AND m.sender_id = $2 AND m.client_id = $3`, roomId, senderId, clientId);
+  return r ? toMessage(r) : null;
+}
+
+/** 글·사진·음성은 "말했다"로 치고(친구 추가 조건), 통화 기록과 안내는 치지 않는다. 이미 들어간 메시지면 null */
+export function addMessage(roomId: string, senderId: string, m: NewMessage): Promise<Message | null> {
   const now = Date.now();
-  const info = q.insertMessage.run(room.id, senderId, kind, body, now);
-  (room.a === senderId ? q.touchRoomA : q.touchRoomB).run({ x: now, y: room.id, spoke: kind === 'call' ? 0 : 1 });
-  return { id: Number(info.lastInsertRowid), roomId: room.id, senderId, kind, body, createdAt: now };
-});
-
-export function markRead(room: RoomMembers, userId: string, now = Date.now()): number {
-  (room.a === userId ? q.readA : q.readB).run(now, room.id);
-  return now;
+  const spoke = m.kind === 'call' || m.kind === 'system' ? 0 : 1;
+  return tx(async (c) => {
+    const row = await c.get<{ id: number }>(
+      `INSERT INTO messages (room_id, sender_id, kind, body, created_at, client_id, reply_to, sec) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT DO NOTHING RETURNING id`,
+      roomId, senderId, m.kind, m.body, now, m.clientId ?? null, m.replyTo ?? null, m.sec ?? null,
+    );
+    if (!row) return null;
+    await c.run('UPDATE rooms SET last_activity_at = $1 WHERE id = $2', now, roomId);
+    await c.run(`UPDATE room_members SET read_at = $1${spoke ? ', spoke = 1' : ''} WHERE room_id = $2 AND user_id = $3`, now, roomId, senderId);
+    if (m.replyTo) return toMessage((await c.get<MessageRow>(`${MESSAGE_SELECT} WHERE m.id = $1`, row.id))!);
+    return toMessage({ id: row.id, room_id: roomId, sender_id: senderId, kind: m.kind, body: m.body, created_at: now, client_id: m.clientId ?? null, reply_to: null, sec: m.sec ?? null });
+  });
 }
 
-export function deleteRoom(roomId: string): void {
-  q.deleteRoom.run(roomId);
-}
+export const patchOf = (m: Message): RoomPatch => ({ id: m.roomId, lastMessage: m, lastActivityAt: m.createdAt, expiresAt: m.createdAt + TTL_MS });
+
+/** 보낸 사람이 자기 메시지를 지운다. 지운 메시지의 원래 내용을 돌려준다(파일을 지우게). 지울 수 없으면 null */
+export const eraseMessage = (id: number, senderId: string): Promise<Message | null> =>
+  tx(async (c) => {
+    const row = await c.get<MessageRow>("SELECT * FROM messages WHERE id = $1 AND sender_id = $2 AND kind IN ('text', 'image', 'voice')", id, senderId);
+    if (!row) return null;
+    await c.run("UPDATE messages SET kind = 'deleted', body = '', sec = NULL, reply_to = NULL WHERE id = $1", id);
+    await c.run('DELETE FROM reactions WHERE message_id = $1', id);
+    return toMessage(row);
+  });
+
+/** 같은 이모티콘을 다시 누르면 취소된다. 한 사람은 메시지마다 하나만 */
+export const react = (messageId: number, userId: string, emoji: string): Promise<Record<string, string[]>> =>
+  tx(async (c) => {
+    const same = await c.run('DELETE FROM reactions WHERE message_id = $1 AND user_id = $2 AND emoji = $3', messageId, userId, emoji);
+    if (!same) {
+      await c.run(
+        `INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (message_id, user_id) DO UPDATE SET emoji = excluded.emoji, created_at = excluded.created_at`,
+        messageId, userId, emoji, Date.now(),
+      );
+    }
+    const out: Record<string, string[]> = {};
+    for (const r of await c.all('SELECT user_id, emoji FROM reactions WHERE message_id = $1 ORDER BY created_at', messageId)) (out[r.emoji] ??= []).push(r.user_id);
+    return out;
+  });
+
+export const markRead = (c: Conn, roomId: string, userId: string, at: number) =>
+  c.run('UPDATE room_members SET read_at = $1 WHERE room_id = $2 AND user_id = $3 AND read_at < $1', at, roomId, userId);
+
+export const setMuted = (roomId: string, userId: string, muted: boolean) =>
+  db.run('UPDATE room_members SET muted = $1 WHERE room_id = $2 AND user_id = $3', muted ? 1 : 0, roomId, userId);
+
+/** 앱 아이콘에 붙일 안 읽은 대화 수. 알림을 끈 방은 세지 않는다 */
+export const totalUnread = (userId: string) =>
+  count(
+    `SELECT COUNT(*) AS c FROM room_members me JOIN messages x ON x.room_id = me.room_id
+     WHERE me.user_id = $1 AND me.muted = 0 AND x.sender_id <> $1 AND x.created_at > me.read_at AND ${COUNTED}`,
+    userId,
+  );
+
+const filesIn = async (c: Conn, roomId: string) =>
+  (await c.all<{ body: string }>("SELECT body FROM messages WHERE room_id = $1 AND kind IN ('image', 'voice')", roomId)).map((r) => r.body);
+
+/** 방을 통째로 지우고, 함께 지울 파일 주소를 돌려준다 */
+export const deleteRoom = (roomId: string): Promise<string[]> =>
+  tx(async (c) => {
+    const files = await filesIn(c, roomId);
+    await c.run('DELETE FROM rooms WHERE id = $1', roomId);
+    return files;
+  });
+
+/** 이 사진·음성을 볼 수 있는 사람인가: 그것이 올라온 대화방에 있는 사람만 */
+export const canOpenFile = (url: string, userId: string) =>
+  has(
+    `SELECT 1 AS x FROM messages m JOIN room_members me ON me.room_id = m.room_id AND me.user_id = $2
+     WHERE m.body = $1 AND m.kind IN ('image', 'voice') AND m.created_at >= me.joined_at`,
+    url, userId,
+  );
 
 export interface Purged {
-  rooms: RoomMembers[];
-  /** 함께 지워야 할 사진 파일 주소 */
-  images: string[];
+  rooms: { id: string; members: string[] }[];
+  files: string[];
 }
 
-/** 24시간 규칙: 오래된 대화를 지우고, 24시간 동안 말이 없던 방을 통째로 지운다 */
-export const purgeExpired = tx((): Purged => {
-  const cutoff = Date.now() - TTL_MS;
-  const images = (q.expiredImages.all(cutoff) as { body: string }[]).map((r) => r.body);
-  q.purgeMessages.run(cutoff);
-  const rows = q.expiredRooms.all(cutoff) as RoomRow[];
-  for (const row of rows) q.deleteRoom.run(row.id);
-  return { rooms: rows.map(members), images };
-});
+/** 24시간 규칙: 오래된 대화를 지우고, 24시간 동안 말이 없던 방을 통째로 지운다. 단체방도 같다 */
+export const purgeExpired = (): Promise<Purged> =>
+  tx(async (c) => {
+    const cutoff = Date.now() - TTL_MS;
+    const files = (await c.all<{ body: string }>("SELECT body FROM messages WHERE created_at < $1 AND kind IN ('image', 'voice')", cutoff)).map((r) => r.body);
+    await c.run('DELETE FROM messages WHERE created_at < $1', cutoff);
+    const rows = await c.all<{ id: string; user_id: string | null }>(
+      'SELECT r.id, m.user_id FROM rooms r LEFT JOIN room_members m ON m.room_id = r.id WHERE r.last_activity_at < $1',
+      cutoff,
+    );
+    const byId = new Map<string, string[]>();
+    for (const r of rows) {
+      const list = byId.get(r.id) ?? byId.set(r.id, []).get(r.id)!;
+      if (r.user_id) list.push(r.user_id);
+    }
+    if (byId.size) await c.run('DELETE FROM rooms WHERE last_activity_at < $1', cutoff);
+    return { files, rooms: [...byId].map(([id, members]) => ({ id, members })) };
+  });
+
+// ───────── 동네 단체방
+
+export const groups = {
+  create: (g: { id: string; title: string; owner: string; lat: number; lng: number }) =>
+    tx(async (c) => {
+      const now = Date.now();
+      await c.run(
+        "INSERT INTO rooms (id, kind, title, owner_id, lat, lng, created_by, created_at, last_activity_at) VALUES ($1, 'group', $2, $3, $4, $5, $3, $6, $6)",
+        g.id, g.title, g.owner, g.lat, g.lng, now,
+      );
+      await c.run('INSERT INTO room_members (room_id, user_id, joined_at, read_at) VALUES ($1, $2, $3, $3)', g.id, g.owner, now);
+    }),
+  ownedBy: (userId: string) => count("SELECT COUNT(*) AS c FROM rooms WHERE kind = 'group' AND owner_id = $1", userId),
+  spot: (roomId: string) => db.get<{ lat: number; lng: number }>("SELECT lat, lng FROM rooms WHERE id = $1 AND kind = 'group'", roomId),
+  /** 이 네모 안의 방들. 거리는 부른 쪽에서 잰다 */
+  within: async (viewerId: string, box: { s: number; n: number; w: number; e: number }): Promise<(Omit<NearbyGroup, 'distance'> & { lat: number; lng: number })[]> =>
+    (
+      await db.all(
+        `SELECT r.id, r.title, r.lat, r.lng, r.last_activity_at,
+           (SELECT COUNT(*) FROM room_members n WHERE n.room_id = r.id) AS members,
+           (SELECT COUNT(*) FROM room_members n WHERE n.room_id = r.id AND n.user_id = $1) AS joined
+         FROM rooms r WHERE r.kind = 'group' AND r.lat BETWEEN $2 AND $3 AND r.lng BETWEEN $4 AND $5
+           AND NOT EXISTS (SELECT 1 FROM room_bans b WHERE b.room_id = r.id AND b.user_id = $1)
+         ORDER BY r.last_activity_at DESC LIMIT 100`,
+        viewerId, box.s, box.n, box.w, box.e,
+      )
+    ).map((r) => ({ id: r.id, title: r.title, lat: r.lat, lng: r.lng, memberCount: r.members, joined: !!r.joined, lastActivityAt: r.last_activity_at })),
+  isBanned: (roomId: string, userId: string) => has('SELECT 1 AS x FROM room_bans WHERE room_id = $1 AND user_id = $2', roomId, userId),
+  /** 자리가 있으면 들어간다. joined: 새로 들어옴, already: 이미 있음, full: 자리가 없음 */
+  join: (roomId: string, userId: string, max: number): Promise<'joined' | 'already' | 'full'> =>
+    tx(async (c) => {
+      // 방 줄을 먼저 고쳐 잡아 두면(값은 그대로) 동시에 들어오려는 사람들이 한 명씩 차례로 센다
+      await c.run('UPDATE rooms SET title = title WHERE id = $1', roomId);
+      if (await c.get('SELECT 1 AS x FROM room_members WHERE room_id = $1 AND user_id = $2', roomId, userId)) return 'already';
+      const n = (await c.get<{ c: number }>('SELECT COUNT(*) AS c FROM room_members WHERE room_id = $1', roomId))!.c;
+      if (n >= max) return 'full';
+      const now = Date.now();
+      await c.run('INSERT INTO room_members (room_id, user_id, joined_at, read_at) VALUES ($1, $2, $3, $3)', roomId, userId, now);
+      return 'joined';
+    }),
+  /** 나간다(또는 내보낸다). 마지막 사람이 나가면 방도 사라진다 */
+  leave: (roomId: string, userId: string, ban = false): Promise<{ deleted: boolean; files: string[] }> =>
+    tx(async (c) => {
+      const files = await filesIn(c, roomId);
+      if (ban) await c.run('INSERT INTO room_bans (room_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', roomId, userId);
+      const deleted = await dropMember(c, roomId, userId);
+      return { deleted, files: deleted ? files : [] };
+    }),
+  members: async (roomId: string): Promise<GroupMember[]> =>
+    (
+      await db.all<UserRow & { owner_id: string }>(
+        'SELECT u.*, r.owner_id FROM room_members m JOIN users u ON u.id = m.user_id JOIN rooms r ON r.id = m.room_id WHERE m.room_id = $1 ORDER BY m.joined_at',
+        roomId,
+      )
+    ).map((r) => ({ ...toPublic(r), owner: r.owner_id === r.id })),
+};
+
+/** 한 사람을 방에서 뺀다. 방장이 나가면 가장 먼저 들어온 사람이 이어받고, 아무도 없으면 방을 지운다(true) */
+async function dropMember(c: Conn, roomId: string, userId: string): Promise<boolean> {
+  await c.run('DELETE FROM room_members WHERE room_id = $1 AND user_id = $2', roomId, userId);
+  const next = await c.get<{ user_id: string }>('SELECT user_id FROM room_members WHERE room_id = $1 ORDER BY joined_at LIMIT 1', roomId);
+  if (!next) {
+    await c.run('DELETE FROM rooms WHERE id = $1', roomId);
+    return true;
+  }
+  await c.run('UPDATE rooms SET owner_id = $1 WHERE id = $2 AND owner_id = $3', next.user_id, roomId, userId);
+  return false;
+}
 
 // ───────── 친구
 
-export function listFriends(userId: string): Friend[] {
-  return (q.friendsOf.all(userId) as (UserRow & { since: number })[]).map((r) => ({ ...toPublic(r), since: r.since }));
-}
+export const listFriends = async (userId: string): Promise<Friend[]> =>
+  (
+    await db.all<UserRow & { since: number }>(
+      'SELECT u.*, f.created_at AS since FROM friends f JOIN users u ON u.id = f.friend_id WHERE f.user_id = $1 ORDER BY LOWER(u.nickname)',
+      userId,
+    )
+  ).map((r) => ({ ...toPublic(r), since: r.since }));
 
-export const isFriend = (x: string, y: string): boolean => !!q.isFriend.get(x, y);
-export const hasRequest = (from: string, to: string): boolean => !!q.hasRequest.get(from, to);
+export const listFriendIds = async (userId: string) =>
+  (await db.all<{ friend_id: string }>('SELECT friend_id FROM friends WHERE user_id = $1', userId)).map((r) => r.friend_id);
 
-export function listRequestsIn(userId: string): PublicUser[] {
-  return (q.requestsIn.all(userId) as UserRow[]).map(toPublic);
-}
+export const isFriend = (x: string, y: string) => has('SELECT 1 AS x FROM friends WHERE user_id = $1 AND friend_id = $2', x, y);
+export const hasRequest = (from: string, to: string) => has('SELECT 1 AS x FROM friend_requests WHERE from_id = $1 AND to_id = $2', from, to);
 
-export function listRequestsOut(userId: string): string[] {
-  return (q.requestsOut.all(userId) as { to_id: string }[]).map((r) => r.to_id);
-}
+export const listRequestsIn = async (userId: string) =>
+  (await db.all<UserRow>('SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.from_id WHERE r.to_id = $1 ORDER BY r.created_at DESC', userId)).map(toPublic);
 
-export function addRequest(from: string, to: string): void {
-  q.insertRequest.run(from, to, Date.now());
-}
+export const listRequestsOut = async (userId: string) =>
+  (await db.all<{ to_id: string }>('SELECT to_id FROM friend_requests WHERE from_id = $1', userId)).map((r) => r.to_id);
 
-export function removeRequest(from: string, to: string): void {
-  q.deleteRequest.run(from, to);
-}
+export const addRequest = (from: string, to: string) =>
+  db.run('INSERT INTO friend_requests (from_id, to_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', from, to, Date.now());
 
-export const makeFriends = tx((x: string, y: string): number => {
-  const now = Date.now();
-  q.insertFriend.run(x, y, now);
-  q.insertFriend.run(y, x, now);
-  q.deleteRequest.run(x, y);
-  q.deleteRequest.run(y, x);
-  return now;
-});
+const DELETE_REQUEST = 'DELETE FROM friend_requests WHERE from_id = $1 AND to_id = $2';
+const DELETE_FRIEND = 'DELETE FROM friends WHERE user_id = $1 AND friend_id = $2';
 
-export const removeFriends = tx((x: string, y: string): void => {
-  q.deleteFriend.run(x, y);
-  q.deleteFriend.run(y, x);
-});
+export const removeRequest = (from: string, to: string) => db.run(DELETE_REQUEST, from, to);
+
+export const makeFriends = (x: string, y: string): Promise<number> =>
+  tx(async (c) => {
+    const now = Date.now();
+    for (const [me, other] of [[x, y], [y, x]]) {
+      await c.run('INSERT INTO friends (user_id, friend_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', me, other, now);
+      await c.run(DELETE_REQUEST, me, other);
+    }
+    return now;
+  });
+
+export const removeFriends = (x: string, y: string) =>
+  tx(async (c) => {
+    await c.run(DELETE_FRIEND, x, y);
+    await c.run(DELETE_FRIEND, y, x);
+  });
 
 // ───────── 차단
 
-export function listBlocked(userId: string): PublicUser[] {
-  return (q.blockedBy.all(userId) as UserRow[]).map(toPublic);
-}
+export const listBlocked = async (userId: string) =>
+  (await db.all<UserRow>('SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.user_id = $1 ORDER BY b.created_at DESC', userId)).map(toPublic);
 
-/** 내가 차단했거나 나를 차단한 사람들 — 지도에서 서로 보이지 않는다 */
-export function listHiddenIds(userId: string): string[] {
-  return (q.hiddenIds.all({ x: userId }) as { id: string }[]).map((r) => r.id);
-}
+/** 내가 차단했거나 나를 차단한 사람들 — 지도에서도 단체방에서도 서로 보이지 않는다 */
+export const listHiddenIds = async (userId: string) =>
+  (
+    await db.all<{ id: string }>('SELECT blocked_id AS id FROM blocks WHERE user_id = $1 UNION SELECT user_id AS id FROM blocks WHERE blocked_id = $1', userId)
+  ).map((r) => r.id);
 
-export const isBlockedEither = (x: string, y: string): boolean => !!q.isBlockedEither.get({ x, y });
+export const isBlockedEither = (x: string, y: string) =>
+  has('SELECT 1 AS x FROM blocks WHERE (user_id = $1 AND blocked_id = $2) OR (user_id = $2 AND blocked_id = $1)', x, y);
 
-export const block = tx((me: string, target: string): string | null => {
-  q.insertBlock.run(me, target, Date.now());
-  q.deleteFriend.run(me, target);
-  q.deleteFriend.run(target, me);
-  q.deleteRequest.run(me, target);
-  q.deleteRequest.run(target, me);
-  const row = q.roomByPair.get(...pair(me, target)) as RoomRow | undefined;
-  if (row) q.deleteRoom.run(row.id);
-  return row?.id ?? null;
-});
+export const block = (me: string, target: string): Promise<{ roomId: string | null; files: string[] }> =>
+  tx(async (c) => {
+    await c.run('INSERT INTO blocks (user_id, blocked_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', me, target, Date.now());
+    for (const [x, y] of [[me, target], [target, me]]) {
+      await c.run(DELETE_FRIEND, x, y);
+      await c.run(DELETE_REQUEST, x, y);
+    }
+    const room = await getRoomBetween(me, target, c);
+    if (!room) return { roomId: null, files: [] };
+    const files = await filesIn(c, room.id);
+    await c.run('DELETE FROM rooms WHERE id = $1', room.id);
+    return { roomId: room.id, files };
+  });
 
-export function unblock(me: string, target: string): void {
-  q.deleteBlock.run(me, target);
-}
+export const unblock = (me: string, target: string) => db.run('DELETE FROM blocks WHERE user_id = $1 AND blocked_id = $2', me, target);
 
-export function listPeerIds(userId: string): string[] {
-  return (q.peersOf.all({ x: userId }) as { id: string }[]).map((r) => r.id);
-}
-
-export function listOnlinePeerIds(userId: string): string[] {
-  return (q.onlinePeersOf.all({ x: userId }) as { id: string }[]).map((r) => r.id);
-}
+/** 접속 상태나 프로필 변경을 알려 줄 상대: 지금 접속해 있는 친구와 대화방 상대 */
+export const listOnlinePeerIds = async (userId: string) =>
+  (
+    await db.all<{ id: string }>(
+      `SELECT DISTINCT o.user_id AS id FROM online o WHERE o.user_id IN (
+         SELECT friend_id FROM friends WHERE user_id = $1
+         UNION SELECT y.user_id FROM room_members x JOIN rooms r ON r.id = x.room_id AND r.kind = 'direct'
+           JOIN room_members y ON y.room_id = x.room_id AND y.user_id <> $1 WHERE x.user_id = $1)`,
+      userId,
+    )
+  ).map((r) => r.id);
 
 // ───────── 접속 상태 (모든 작업 프로세스가 함께 본다)
 
 export const online = {
-  add: (socketId: string, userId: string, worker: number) => void q.onlineAdd.run(socketId, userId, worker),
-  remove: (socketId: string) => void q.onlineRemove.run(socketId),
-  setVisible: (socketId: string, visible: boolean) => void q.onlineVisible.run(visible ? 1 : 0, socketId),
-  has: (userId: string): boolean => !!q.isOnline.get(userId),
+  add: (c: Conn, socketId: string, userId: string, worker: number) =>
+    c.run('INSERT INTO online (socket_id, user_id, node, worker, visible) VALUES ($1, $2, $3, $4, 1) ON CONFLICT (socket_id) DO NOTHING', socketId, userId, NODE_NAME, worker),
+  remove: (c: Conn, socketId: string) => c.run('DELETE FROM online WHERE socket_id = $1', socketId),
+  setVisible: (c: Conn, socketId: string, visible: boolean) => c.run('UPDATE online SET visible = $1 WHERE socket_id = $2', visible ? 1 : 0, socketId),
+  has: (userId: string) => has('SELECT 1 AS x FROM online WHERE user_id = $1 LIMIT 1', userId),
+  hasOther: (userId: string, socketId: string) => has('SELECT 1 AS x FROM online WHERE user_id = $1 AND socket_id <> $2 LIMIT 1', userId, socketId),
+  /** 이 가운데 지금 접속해 있는 사람들 */
+  among: async (ids: string[]) =>
+    ids.length ? new Set((await db.all<{ user_id: string }>(`SELECT DISTINCT user_id FROM online WHERE user_id IN (${slots(ids.length)})`, ...ids)).map((r) => r.user_id)) : new Set<string>(),
   /** 앱 화면을 보고 있는 기기가 하나라도 있는가 */
-  watching: (userId: string): boolean => !!q.isWatching.get(userId),
-  count: () => q.onlineCount.get() as { users: number; sockets: number },
+  watching: (userId: string) => has('SELECT 1 AS x FROM online WHERE user_id = $1 AND visible = 1 LIMIT 1', userId),
+  count: async () => (await db.get<{ users: number; sockets: number }>('SELECT COUNT(DISTINCT user_id) AS users, COUNT(*) AS sockets FROM online'))!,
+  countOf: (userId: string) => count('SELECT COUNT(*) AS c FROM online WHERE user_id = $1', userId),
   /** 죽은 작업 프로세스가 맡고 있던 연결을 지우고 돌려준다 */
-  clearWorker: (worker: number) => q.onlineClearWorker.all(worker) as { socket_id: string; user_id: string }[],
-  countOf: (userId: string): number => (q.onlineCountOf.get(userId) as { c: number }).c,
+  clearWorker: (node: string, worker: number) =>
+    db.all<{ socket_id: string; user_id: string }>('DELETE FROM online WHERE node = $1 AND worker = $2 RETURNING socket_id, user_id', node, worker),
+  clearNode: (node: string) => db.all<{ socket_id: string; user_id: string }>('DELETE FROM online WHERE node = $1 RETURNING socket_id, user_id', node),
+  /** 상태 보고가 끊긴 다른 서버들 (서버가 통째로 죽었다) */
+  deadNodes: async (silentMs: number) =>
+    (
+      await db.all<{ node: string }>(
+        'SELECT DISTINCT o.node FROM online o WHERE o.node <> $1 AND NOT EXISTS (SELECT 1 FROM worker_stats w WHERE w.node = o.node AND w.at > $2)',
+        NODE_NAME, Date.now() - silentMs,
+      )
+    ).map((r) => r.node),
 };
 
 // ───────── 통화
@@ -871,28 +878,65 @@ export interface CallRow {
   to_socket: string | null;
   created_at: number;
   accepted_at: number | null;
+  from_gone_at: number | null;
+  to_gone_at: number | null;
+}
+
+class Busy extends Error {
+  constructor(public userId: string) {
+    super('busy');
+  }
 }
 
 export const calls = {
   /** 누가 이미 통화 중이면 그 사람 id 를, 만들었으면 null 을 돌려준다 */
-  create: tx((c: { id: string; from: string; to: string; kind: CallKind; fromSocket: string }): string | null => {
-    const busy = q.callBusy.get(c.from, c.to) as { user_id: string } | undefined;
-    if (busy) return busy.user_id;
-    q.callInsert.run({ ...c, now: Date.now() });
-    q.callParty.run(c.from, c.id);
-    q.callParty.run(c.to, c.id);
-    return null;
-  }),
-  get: (id: string) => q.callGet.get(id) as CallRow | undefined,
-  accept: (id: string, toSocket: string): boolean => q.callAccept.run(toSocket, Date.now(), id).changes === 1,
+  create: (c: { id: string; from: string; to: string; kind: CallKind; fromSocket: string }): Promise<string | null> =>
+    tx(async (t) => {
+      await t.run(
+        "INSERT INTO calls (id, from_id, to_id, kind, state, from_socket, created_at) VALUES ($1, $2, $3, $4, 'ringing', $5, $6)",
+        c.id, c.from, c.to, c.kind, c.fromSocket, Date.now(),
+      );
+      // 두 사람이 동시에 서로에게 걸어도 엇갈려 기다리지 않게 늘 같은 순서로 자리를 잡는다
+      for (const id of [c.from, c.to].sort()) {
+        if (!(await t.run('INSERT INTO call_parties (user_id, call_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', id, c.id))) throw new Busy(id);
+      }
+      return null;
+    }).catch((e) => {
+      if (e instanceof Busy) return e.userId;
+      throw e;
+    }),
+  get: (id: string) => db.get<CallRow>('SELECT * FROM calls WHERE id = $1', id),
+  accept: async (id: string, toSocket: string) =>
+    (await db.run("UPDATE calls SET state = 'active', to_socket = $1, accepted_at = $2 WHERE id = $3 AND state = 'ringing'", toSocket, Date.now(), id)) === 1,
   /** 끝낸 쪽만 줄을 돌려받는다 — 두 프로세스가 동시에 끝내도 뒤처리는 한 번만 */
-  end: (id: string) => q.callEnd.get(id) as CallRow | undefined,
+  end: (id: string) => db.get<CallRow>('DELETE FROM calls WHERE id = $1 RETURNING *', id),
   /** 아직 울리는 중일 때만 끝낸다 (그 사이 받았으면 건드리지 않는다) */
-  endIfRinging: (id: string) => q.callEndRinging.get(id) as CallRow | undefined,
-  ofSocket: (socketId: string) => q.callsOfSocket.all({ s: socketId }) as CallRow[],
-  ofUser: (userId: string) => q.callOfUser.get(userId) as CallRow | undefined,
-  ringingFor: (userId: string) => q.callRingingFor.get(userId) as CallRow | undefined,
-  stale: (cutoff: number) => q.callsStale.all(cutoff) as CallRow[],
+  endIfRinging: (id: string) => db.get<CallRow>("DELETE FROM calls WHERE id = $1 AND state = 'ringing' RETURNING *", id),
+  /** 끊긴 사람이 정해진 시각까지 돌아오지 않았을 때만 끝낸다 */
+  endIfGone: (id: string, cutoff: number) => db.get<CallRow>('DELETE FROM calls WHERE id = $1 AND (from_gone_at <= $2 OR to_gone_at <= $2) RETURNING *', id, cutoff),
+  ofSocket: (socketId: string) => db.all<CallRow>('SELECT * FROM calls WHERE from_socket = $1 OR to_socket = $1', socketId),
+  ofUser: (userId: string) => db.get<CallRow>('SELECT c.* FROM call_parties p JOIN calls c ON c.id = p.call_id WHERE p.user_id = $1', userId),
+  ringingFor: (userId: string) => db.get<CallRow>("SELECT * FROM calls WHERE to_id = $1 AND state = 'ringing'", userId),
+  stale: (cutoff: number) => db.all<CallRow>("SELECT * FROM calls WHERE state = 'ringing' AND created_at < $1", cutoff),
+  /** 통화 중에 연결이 끊긴 채 오래된 것 */
+  gone: (cutoff: number) => db.all<CallRow>('SELECT * FROM calls WHERE from_gone_at <= $1 OR to_gone_at <= $1', cutoff),
+  /** 통화 중이던 연결이 끊겼다. 다시 붙을 시간을 준다 */
+  markGone: (id: string, socketId: string) =>
+    db.run(
+      `UPDATE calls SET from_gone_at = CASE WHEN from_socket = $2 THEN $3 ELSE from_gone_at END,
+         to_gone_at = CASE WHEN to_socket = $2 THEN $3 ELSE to_gone_at END WHERE id = $1`,
+      id, socketId, Date.now(),
+    ),
+  /** 다시 붙은 연결로 통화를 이어받는다 */
+  resume: async (id: string, userId: string, socketId: string) =>
+    (await db.run(
+      `UPDATE calls SET from_socket = CASE WHEN from_id = $2 THEN $3 ELSE from_socket END,
+         to_socket = CASE WHEN to_id = $2 THEN $3 ELSE to_socket END,
+         from_gone_at = CASE WHEN from_id = $2 THEN NULL ELSE from_gone_at END,
+         to_gone_at = CASE WHEN to_id = $2 THEN NULL ELSE to_gone_at END
+       WHERE id = $1 AND state = 'active' AND (from_id = $2 OR to_id = $2)`,
+      id, userId, socketId,
+    )) === 1,
 };
 
 // ───────── 인증번호 (auth.ts 가 쓴다)
@@ -905,41 +949,48 @@ export interface CodeRow {
   tries: number;
 }
 
+const recentSends = (key: string, windowMs: number) => count('SELECT COUNT(*) AS c FROM auth_sends WHERE key = $1 AND at > $2', key, Date.now() - windowMs);
+const markSend = (key: string) => db.run('INSERT INTO auth_sends (key, at) VALUES ($1, $2)', key, Date.now());
+
 export const authStore = {
-  getCode: (phoneHash: string) => q.codeGet.get(phoneHash) as CodeRow | undefined,
+  getCode: (phoneHash: string) => db.get<CodeRow>('SELECT * FROM auth_codes WHERE phone_hash = $1', phoneHash),
   putCode: (phoneHash: string, codeHash: string, expiresAt: number) =>
-    void q.codePut.run(phoneHash, codeHash, expiresAt, Date.now()),
-  addTry: (phoneHash: string) => void q.codeTry.run(phoneHash),
-  deleteCode: (phoneHash: string) => void q.codeDelete.run(phoneHash),
+    db.run(
+      `INSERT INTO auth_codes (phone_hash, code_hash, expires_at, sent_at, tries) VALUES ($1, $2, $3, $4, 0)
+       ON CONFLICT (phone_hash) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, sent_at = excluded.sent_at, tries = 0`,
+      phoneHash, codeHash, expiresAt, Date.now(),
+    ),
+  /** 시도 횟수를 하나 올리고 올린 뒤의 줄을 돌려준다. 동시에 여러 번 시도해도 빠짐없이 센다 */
+  addTry: (phoneHash: string) => db.get<CodeRow>('UPDATE auth_codes SET tries = tries + 1 WHERE phone_hash = $1 RETURNING *', phoneHash),
+  /** 지웠으면 true — 같은 인증번호로 동시에 두 번 들어와도 한쪽만 통과한다 */
+  deleteCode: async (phoneHash: string) => (await db.run('DELETE FROM auth_codes WHERE phone_hash = $1', phoneHash)) === 1,
   /** 정해진 시간 안에 max 번을 넘었으면 true, 아니면 이번 것을 적고 false */
-  tooMany: tx((key: string, max: number, windowMs: number): boolean => {
-    const now = Date.now();
-    if ((q.sendCount.get(key, now - windowMs) as { c: number }).c >= max) return true;
-    q.sendAdd.run(key, now);
+  tooMany: async (key: string, max: number, windowMs: number) => {
+    if ((await recentSends(key, windowMs)) >= max) return true;
+    await markSend(key);
     return false;
-  }),
+  },
   putTicket: (ticketHash: string, phoneHash: string, phoneTail: string, expiresAt: number) =>
-    void q.ticketPut.run(ticketHash, phoneHash, phoneTail, expiresAt),
-  getTicket: (ticketHash: string) =>
-    q.ticketGet.get(ticketHash) as { phone_hash: string; phone_tail: string; expires_at: number } | undefined,
-  deleteTicket: (ticketHash: string) => void q.ticketDelete.run(ticketHash),
-  sweep: () => {
+    db.run('INSERT INTO auth_tickets (ticket_hash, phone_hash, phone_tail, expires_at) VALUES ($1, $2, $3, $4)', ticketHash, phoneHash, phoneTail, expiresAt),
+  getTicket: (ticketHash: string) => db.get<{ phone_hash: string; phone_tail: string; expires_at: number }>('SELECT * FROM auth_tickets WHERE ticket_hash = $1', ticketHash),
+  deleteTicket: async (ticketHash: string) => (await db.run('DELETE FROM auth_tickets WHERE ticket_hash = $1', ticketHash)) === 1,
+  sweep: async () => {
     const now = Date.now();
-    q.authSweep1.run(now);
-    q.authSweep2.run(now);
-    q.authSweep3.run(now - 25 * 60 * 60_000);
+    await db.run('DELETE FROM auth_codes WHERE expires_at < $1', now);
+    await db.run('DELETE FROM auth_tickets WHERE expires_at < $1', now);
+    await db.run('DELETE FROM auth_sends WHERE at < $1', now - 25 * 60 * 60_000);
   },
   /** 횟수 제한 없이 적어만 둔다 / 최근에 적힌 횟수 */
-  mark: (key: string) => void q.sendAdd.run(key, Date.now()),
-  recent: (key: string, windowMs: number): number => (q.sendCount.get(key, Date.now() - windowMs) as { c: number }).c,
+  mark: markSend,
+  recent: recentSends,
 };
 
 // ───────── 위치정보 수집·이용·제공 사실 확인자료
 
 export const locLog = {
-  start: (userId: string): number => Number(q.locStart.run(userId, Date.now()).lastInsertRowid),
-  end: (id: number) => void q.locEnd.run(Date.now(), id),
-  purge: (cutoff: number) => void q.locPurge.run(cutoff),
+  start: async (c: Conn, userId: string) => (await c.get<{ id: number }>('INSERT INTO location_logs (user_id, started_at) VALUES ($1, $2) RETURNING id', userId, Date.now()))!.id,
+  end: (c: Conn, id: number) => c.run('UPDATE location_logs SET ended_at = $1 WHERE id = $2', Date.now(), id),
+  purge: (cutoff: number) => db.run('DELETE FROM location_logs WHERE started_at < $1', cutoff),
 };
 
 // ───────── 신고
@@ -968,82 +1019,112 @@ export interface ReportRow {
   resolved_by: string | null;
 }
 
+const REPORT_COLUMNS = 'id, reporter_id, target_id, reporter_name, target_name, reason, detail, status, action, note, created_at, resolved_at, resolved_by';
+
 export const reports = {
-  add: (r: {
-    id: string;
-    reporterId: string;
-    targetId: string;
-    reporterName: string;
-    targetName: string;
-    reason: string;
-    detail: string;
-    evidence: ReportEvidence[];
-  }) => void q.reportInsert.run({ ...r, evidence: JSON.stringify(r.evidence), now: Date.now() }),
-  hasOpen: (reporterId: string, targetId: string): boolean => !!q.reportOpenBy.get(reporterId, targetId),
-  countBy: (reporterId: string, since: number): number => (q.reportCountBy.get(reporterId, since) as { c: number }).c,
-  list: (open: boolean) => (open ? q.reportList.all('open') : q.reportListDone.all()) as Omit<ReportRow, 'evidence'>[],
-  get: (id: string) => q.reportGet.get(id) as ReportRow | undefined,
-  resolve: (id: string, status: 'resolved' | 'dismissed', action: string, note: string, by: string): boolean =>
-    q.reportResolve.run(status, action, note, Date.now(), by, id).changes === 1,
-  countOpen: (): number => (q.reportCountOpen.get() as { c: number }).c,
-  countAgainst: (targetId: string): number => (q.reportCountTarget.get(targetId) as { c: number }).c,
-  /** 처리한 지 오래된 신고를 지우고 그 id 를 돌려준다 (증거 파일도 지우게) */
-  purgeOld: tx((cutoff: number): string[] => {
-    const ids = (q.reportsOld.all(cutoff) as { id: string }[]).map((r) => r.id);
-    for (const id of ids) q.reportDelete.run(id);
-    return ids;
-  }),
+  add: (r: { id: string; reporterId: string; targetId: string; reporterName: string; targetName: string; reason: string; detail: string; evidence: ReportEvidence[] }) =>
+    db.run(
+      'INSERT INTO reports (id, reporter_id, target_id, reporter_name, target_name, reason, detail, evidence, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      r.id, r.reporterId, r.targetId, r.reporterName, r.targetName, r.reason, r.detail, JSON.stringify(r.evidence), Date.now(),
+    ),
+  hasOpen: (reporterId: string, targetId: string) => has("SELECT 1 AS x FROM reports WHERE reporter_id = $1 AND target_id = $2 AND status = 'open'", reporterId, targetId),
+  countBy: (reporterId: string, since: number) => count('SELECT COUNT(*) AS c FROM reports WHERE reporter_id = $1 AND created_at > $2', reporterId, since),
+  list: (open: boolean) =>
+    db.all<Omit<ReportRow, 'evidence'>>(
+      open
+        ? `SELECT ${REPORT_COLUMNS} FROM reports WHERE status = 'open' ORDER BY created_at DESC LIMIT 100`
+        : `SELECT ${REPORT_COLUMNS} FROM reports WHERE status <> 'open' ORDER BY resolved_at DESC LIMIT 100`,
+    ),
+  get: (id: string) => db.get<ReportRow>('SELECT * FROM reports WHERE id = $1', id),
+  resolve: async (id: string, status: 'resolved' | 'dismissed', action: string, note: string, by: string) =>
+    (await db.run("UPDATE reports SET status = $1, action = $2, note = $3, resolved_at = $4, resolved_by = $5 WHERE id = $6 AND status = 'open'", status, action, note, Date.now(), by, id)) === 1,
+  /** 처리한 지 오래된 신고를 지우고 그 증거 파일의 주소를 돌려준다 */
+  purgeOld: async (cutoff: number): Promise<string[]> =>
+    (await db.all<{ evidence: string }>("DELETE FROM reports WHERE status <> 'open' AND resolved_at < $1 RETURNING evidence", cutoff)).flatMap((r) =>
+      parse<ReportEvidence[]>(r.evidence, []).map((e) => e.body).filter((b) => b.startsWith('/uploads/')),
+    ),
 };
 
 // ───────── 프로필 사진 검수
 
 export const photos = {
-  add: tx((userId: string, url: string) => {
-    q.photoSupersede.run(userId);
-    q.photoAdd.run(userId, url, Date.now());
-  }),
-  pending: () => q.photoPending.all() as { id: number; url: string; created_at: number; user_id: string; nickname: string }[],
-  get: (id: number) => q.photoGet.get(id) as { id: number; user_id: string; url: string; status: string } | undefined,
-  set: (id: number, status: 'ok' | 'removed') => void q.photoSet.run(status, id),
-  countPending: (): number => (q.photoCountPending.get() as { c: number }).c,
+  add: (userId: string, url: string) =>
+    tx(async (c) => {
+      await c.run("UPDATE photo_reviews SET status = 'replaced' WHERE user_id = $1 AND status = 'pending'", userId);
+      await c.run('INSERT INTO photo_reviews (user_id, url, created_at) VALUES ($1, $2, $3)', userId, url, Date.now());
+    }),
+  pending: () =>
+    db.all<{ id: number; url: string; created_at: number; user_id: string; nickname: string }>(
+      `SELECT p.id, p.url, p.created_at, u.id AS user_id, u.nickname FROM photo_reviews p JOIN users u ON u.id = p.user_id
+       WHERE p.status = 'pending' ORDER BY p.id DESC LIMIT 60`,
+    ),
+  get: (id: number) => db.get<{ id: number; user_id: string; url: string; status: string }>('SELECT * FROM photo_reviews WHERE id = $1', id),
+  set: (id: number, status: 'ok' | 'removed') => db.run('UPDATE photo_reviews SET status = $1 WHERE id = $2', status, id),
   /** 그 사진이 아직 프로필에 걸려 있을 때만 내린다 */
-  clearAvatar: (userId: string, url: string): boolean => q.clearAvatar.run(userId, url).changes === 1,
+  clearAvatar: async (userId: string, url: string) => (await db.run('UPDATE users SET avatar = NULL WHERE id = $1 AND avatar = $2', userId, url)) === 1,
 };
 
 // ───────── 금지어
 
 export const words = {
-  list: (): string[] => (q.words.all() as { word: string }[]).map((r) => r.word),
-  add: (word: string) => void q.wordAdd.run(word, Date.now()),
-  remove: (word: string) => void q.wordRemove.run(word),
+  list: async () => (await db.all<{ word: string }>('SELECT word FROM banned_words ORDER BY word')).map((r) => r.word),
+  add: (word: string) => db.run('INSERT INTO banned_words (word, created_at) VALUES ($1, $2) ON CONFLICT DO NOTHING', word, Date.now()),
+  remove: (word: string) => db.run('DELETE FROM banned_words WHERE word = $1', word),
+};
+
+// ───────── 화면 오류
+
+export const clientErrors = {
+  add: (e: { hash: string; message: string; stack: string; screen: string; agent: string }) =>
+    db.run(
+      `INSERT INTO client_errors (hash, message, stack, screen, agent, first_at, last_at) VALUES ($1, $2, $3, $4, $5, $6, $6)
+       ON CONFLICT (hash) DO UPDATE SET count = client_errors.count + 1, last_at = excluded.last_at, agent = excluded.agent, screen = excluded.screen`,
+      e.hash, e.message, e.stack, e.screen, e.agent, Date.now(),
+    ),
+  list: async (): Promise<AdminError[]> =>
+    (await db.all('SELECT * FROM client_errors ORDER BY last_at DESC LIMIT 100')).map((r) => ({
+      id: r.id, message: r.message, stack: r.stack, screen: r.screen, agent: r.agent, count: r.count, firstAt: r.first_at, lastAt: r.last_at,
+    })),
+  remove: (id: number) => db.run('DELETE FROM client_errors WHERE id = $1', id),
+  purge: (cutoff: number) => db.run('DELETE FROM client_errors WHERE last_at < $1', cutoff),
 };
 
 // ───────── 운영 현황
 
-
-const toAdminUser = (r: UserRow): AdminUser => ({
-  ...toPublic(r),
-  phoneTail: r.phone_tail,
-  createdAt: r.created_at,
-  suspendedUntil: r.suspended_until > Date.now() ? r.suspended_until : 0,
-  suspendedReason: r.suspended_reason,
-  reports: reports.countAgainst(r.id),
-  online: online.has(r.id),
-});
-
-export function searchUsers(query: string): AdminUser[] {
-  const s = query.trim();
-  if (!s) return (q.recentUsers.all() as UserRow[]).map(toAdminUser);
-  const like = `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  return (q.searchUsers.all({ like, tail: s, id: s }) as UserRow[]).map(toAdminUser);
+async function toAdminUsers(rows: UserRow[]): Promise<AdminUser[]> {
+  if (!rows.length) return [];
+  const ids = rows.map((r) => r.id);
+  const on = await online.among(ids);
+  const against = new Map(
+    (await db.all<{ target_id: string; c: number }>(`SELECT target_id, COUNT(*) AS c FROM reports WHERE target_id IN (${slots(ids.length)}) GROUP BY target_id`, ...ids)).map((r) => [r.target_id, r.c]),
+  );
+  return rows.map((r) => ({
+    ...toPublic(r),
+    phoneTail: r.phone_tail,
+    createdAt: r.created_at,
+    suspendedUntil: r.suspended_until > Date.now() ? r.suspended_until : 0,
+    suspendedReason: r.suspended_reason,
+    reports: against.get(r.id) ?? 0,
+    online: on.has(r.id),
+  }));
 }
 
-export function getAdminUser(id: string): AdminUser | null {
-  const r = q.userById.get(id) as UserRow | undefined;
-  return r ? toAdminUser(r) : null;
+export async function searchUsers(query: string): Promise<AdminUser[]> {
+  const s = query.trim();
+  if (!s) return toAdminUsers(await db.all<UserRow>('SELECT * FROM users ORDER BY created_at DESC LIMIT 40'));
+  const like = `%${s.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  return toAdminUsers(
+    await db.all<UserRow>("SELECT * FROM users WHERE LOWER(nickname) LIKE $1 ESCAPE '\\' OR phone_tail = $2 OR id = $2 ORDER BY created_at DESC LIMIT 40", like, s),
+  );
+}
+
+export async function getAdminUser(id: string): Promise<AdminUser | null> {
+  const r = await userRow(id);
+  return r ? (await toAdminUsers([r]))[0] : null;
 }
 
 export interface WorkerStat {
+  node: string;
   slot: number;
   pid: number;
   at: number;
@@ -1056,15 +1137,26 @@ export interface WorkerStat {
 
 export const stats = {
   put: (s: { slot: number; pid: number; sockets: number; lagMs: number; rssMb: number; messages: number; startedAt: number }) =>
-    void q.statPut.run({ ...s, at: Date.now() }),
-  workers: (): WorkerStat[] => q.statAll.all(Date.now() - 20_000) as WorkerStat[],
-  totals: () => ({
-    users: (q.countUsers.get() as { c: number }).c,
-    suspended: (q.countSuspended.get(Date.now()) as { c: number }).c,
-    openReports: reports.countOpen(),
-    pendingPhotos: photos.countPending(),
-    online: online.count().users,
-    sockets: online.count().sockets,
-    messagesLastMin: (q.msgCountSince.get(Date.now() - 60_000) as { c: number }).c,
-  }),
+    db.run(
+      `INSERT INTO worker_stats (node, slot, pid, at, sockets, lag_ms, rss_mb, messages, started_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       ON CONFLICT (node, slot) DO UPDATE SET pid = excluded.pid, at = excluded.at, sockets = excluded.sockets, lag_ms = excluded.lag_ms,
+         rss_mb = excluded.rss_mb, messages = excluded.messages, started_at = excluded.started_at`,
+      NODE_NAME, s.slot, s.pid, Date.now(), s.sockets, s.lagMs, s.rssMb, s.messages, s.startedAt,
+    ),
+  workers: () => db.all<WorkerStat>('SELECT * FROM worker_stats WHERE at > $1 ORDER BY node, slot', Date.now() - 20_000),
+  forget: (node: string) => db.run('DELETE FROM worker_stats WHERE node = $1', node),
+  totals: async () => {
+    const now = Date.now();
+    const on = await online.count();
+    return {
+      users: await count('SELECT COUNT(*) AS c FROM users'),
+      suspended: await count('SELECT COUNT(*) AS c FROM users WHERE suspended_until > $1', now),
+      openReports: await count("SELECT COUNT(*) AS c FROM reports WHERE status = 'open'"),
+      pendingPhotos: await count("SELECT COUNT(*) AS c FROM photo_reviews WHERE status = 'pending'"),
+      openErrors: await count('SELECT COUNT(*) AS c FROM client_errors'),
+      online: on.users,
+      sockets: on.sockets,
+      messagesLastMin: await count('SELECT COUNT(*) AS c FROM messages WHERE created_at > $1', now - 60_000),
+    };
+  },
 };

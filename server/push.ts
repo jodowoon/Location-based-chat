@@ -2,19 +2,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import * as webpush from 'web-push';
-import { DATA_DIR, VAPID_SUBJECT } from './config';
+import { DATA_DIR, VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY, VAPID_SUBJECT } from './config';
 import * as db from './db';
+import type { NotifyPrefs } from '../shared/types';
 
-const keyFile = path.join(DATA_DIR, 'vapid.json');
-let keys: { publicKey: string; privateKey: string };
-try {
-  keys = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
-} catch {
-  // 이 열쇠가 바뀌면 기존 구독이 모두 무효가 되므로 한 번 만들어 계속 쓴다
-  keys = webpush.generateVAPIDKeys();
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(keyFile, JSON.stringify(keys), { mode: 0o600 });
+function loadKeys(): { publicKey: string; privateKey: string } {
+  if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) return { publicKey: VAPID_PUBLIC_KEY, privateKey: VAPID_PRIVATE_KEY };
+  const file = path.join(DATA_DIR, 'vapid.json');
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    // 이 열쇠가 바뀌면 기존 구독이 모두 무효가 되므로 한 번 만들어 계속 쓴다
+    const made = webpush.generateVAPIDKeys();
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(made), { mode: 0o600 });
+    return made;
+  }
 }
+const keys = loadKeys();
 webpush.setVapidDetails(VAPID_SUBJECT, keys.publicKey, keys.privateKey);
 
 export const publicKey = keys.publicKey;
@@ -27,6 +32,8 @@ export interface PushPayload {
   /** 알림을 누르면 열 주소 */
   url: string;
   icon?: string;
+  /** 알림 내용을 숨겨 둔 사람에게 대신 보일 말 */
+  plain: string;
   /** 걸려 온 전화: 사용자가 누르거나 닫을 때까지 알림을 띄워 둔다 */
   call?: boolean;
 }
@@ -41,24 +48,53 @@ export interface PushOptions {
 /** 푸시 서비스가 받는 topic 꼴(영문·숫자·-_ 32자 이내)로 */
 export const topicOf = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32);
 
+const clocks = new Map<string, Intl.DateTimeFormat>();
+
+/** 지금이 그 사람의 방해 금지 시간인가 */
+export function isQuiet(n: NotifyPrefs, now = Date.now()): boolean {
+  const { on, from, to, tz } = n.quiet;
+  if (!on || from === to) return false;
+  let clock = clocks.get(tz);
+  if (!clock) {
+    try {
+      clock = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    } catch {
+      clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    }
+    clocks.set(tz, clock);
+  }
+  const [h, m] = clock.format(now).split(':').map(Number);
+  const t = h * 60 + m;
+  return from < to ? t >= from && t < to : t >= from || t < to; // 밤 11시~아침 7시처럼 자정을 넘기면 양쪽
+}
+
+/** 그 사람이 알림을 켠 모든 기기로 보낸다. 방해 금지 시간이면 보내지 않고, 내용을 숨겨 두었으면 숨겨서 보낸다 */
 export async function pushToUser(userId: string, payload: PushPayload, opts: PushOptions = {}): Promise<void> {
-  const subs = db.listPushSubs(userId);
-  if (!subs.length) return;
-  const body = JSON.stringify(payload);
-  await Promise.all(
-    subs.map(async (s) => {
-      try {
-        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, body, {
-          TTL: opts.ttl ?? 60 * 60,
-          urgency: 'high',
-          ...(opts.topic ? { topic: opts.topic } : {}),
-        });
-      } catch (e) {
-        const status = (e as { statusCode?: number }).statusCode;
-        // 사용자가 알림을 껐거나 앱을 지웠다 → 구독을 지운다
-        if (status === 404 || status === 410) db.deletePushSub(s.endpoint);
-        else console.error('[push]', status ?? e);
-      }
-    }),
-  );
+  try {
+    const subs = await db.listPushSubs(userId);
+    if (!subs.length) return;
+    const notify = await db.getNotify(userId);
+    if (isQuiet(notify)) return;
+    const { plain, ...full } = payload;
+    const shown = notify.preview ? full : { ...full, title: '곁', body: plain, icon: undefined };
+    const body = JSON.stringify({ ...shown, badge: await db.totalUnread(userId) });
+    await Promise.all(
+      subs.map(async (s) => {
+        try {
+          await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, body, {
+            TTL: opts.ttl ?? 60 * 60,
+            urgency: 'high',
+            ...(opts.topic ? { topic: opts.topic } : {}),
+          });
+        } catch (e) {
+          const status = (e as { statusCode?: number }).statusCode;
+          // 사용자가 알림을 껐거나 앱을 지웠다 → 구독을 지운다
+          if (status === 404 || status === 410) await db.deletePushSub(s.endpoint);
+          else console.error('[push]', status ?? e);
+        }
+      }),
+    );
+  } catch (e) {
+    console.error('[push]', e);
+  }
 }

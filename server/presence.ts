@@ -1,9 +1,12 @@
 // 지금 접속한 사람들의 위치. DB 에 쓰지 않고 메모리에만 둔다 — 초마다 바뀌는 값이라
 // 디스크에 닿으면 그것만으로 과부하가 된다. 격자 색인으로 "이 화면 안의 사람"을 빠르게 찾는다.
-import type { PublicUser } from '../shared/types';
+import type { PublicUser, Visibility } from '../shared/types';
 
 /** 격자 한 칸 크기(도). 약 2km */
 const CELL = 0.02;
+
+/** 위치를 비공개로 둔 사람은 여기에 아예 들어오지 않는다 */
+export type Shown = Exclude<Visibility, 'none'>;
 
 export interface Entry {
   id: string;
@@ -13,6 +16,8 @@ export interface Entry {
   /** 마지막으로 위치가 오거나 접속이 끊긴 시각 */
   at: number;
   key: string;
+  /** 누구에게 보이는가 */
+  vis: Shown;
   p: PublicUser;
   /** 프로필이 바뀔 때마다 올라간다. 보는 쪽이 새 프로필을 받아야 하는지 가린다 */
   pv: number;
@@ -20,29 +25,42 @@ export interface Entry {
   local: boolean;
 }
 
+interface Full {
+  id: string;
+  lat: number;
+  lng: number;
+  on: boolean;
+  at: number;
+  vis: Shown;
+  p: PublicUser;
+}
+
 /** 프로세스끼리 주고받는 변경 묶음 */
 export interface Wire {
-  /** [id, 위도, 경도] 가 차례로 이어진 배열 */
+  /** 자리만 옮긴 사람: [id, 위도, 경도] 가 차례로 이어진 배열 */
   loc: (string | number)[];
   on: string[];
   off: string[];
   rm: string[];
   prof: PublicUser[];
-  /** 새로 뜬 프로세스에게 주는 전체 목록: [id, 위도, 경도, 접속(1/0), 시각] 이 이어진 배열 */
-  full?: (string | number)[];
+  /** 처음 나타났거나 공개 범위가 바뀐 사람, 새로 뜬 프로세스에게 주는 전체 목록 */
+  full: Full[];
 }
 
 const outLoc = new Map<string, [number, number]>();
-let out: Omit<Wire, 'loc'> = { on: [], off: [], rm: [], prof: [] };
+const outFull = new Map<string, Full>();
+const empty = () => ({ on: [] as string[], off: [] as string[], rm: [] as string[], prof: [] as PublicUser[] });
+let out = empty();
 
 /** 지난번 이후 이 프로세스에서 생긴 변경을 꺼낸다. 없으면 null */
 export function takeOutbox(): Wire | null {
-  if (!outLoc.size && !out.on.length && !out.off.length && !out.rm.length && !out.prof.length) return null;
+  if (!outLoc.size && !outFull.size && !out.on.length && !out.off.length && !out.rm.length && !out.prof.length) return null;
   const loc: (string | number)[] = [];
   for (const [id, [lat, lng]] of outLoc) loc.push(id, lat, lng);
+  const w: Wire = { loc, full: [...outFull.values()], ...out };
   outLoc.clear();
-  const w: Wire = { loc, ...out };
-  out = { on: [], off: [], rm: [], prof: [] };
+  outFull.clear();
+  out = empty();
   return w;
 }
 
@@ -74,23 +92,45 @@ function unplace(e: Entry) {
   if (set.size === 0) grid.delete(e.key);
 }
 
-function put(id: string, lat: number, lng: number, p: PublicUser, on: boolean, at: number, local: boolean): void {
-  let e = entries.get(id);
+function put(f: Full, local: boolean): void {
+  let e = entries.get(f.id);
   if (!e) {
-    e = { id, lat, lng, on, at, key: '', p, pv: 1, local };
-    entries.set(id, e);
+    e = { ...f, key: '', pv: 1, local };
+    entries.set(f.id, e);
+  } else {
+    if (e.p !== f.p) {
+      e.p = f.p;
+      e.pv++;
+    }
+    e.lat = f.lat;
+    e.lng = f.lng;
+    e.on = f.on;
+    e.at = f.at;
+    e.vis = f.vis;
+    e.local = local;
   }
-  e.lat = lat;
-  e.lng = lng;
-  e.on = on;
-  e.at = at;
-  e.local = local;
-  place(e, keyOf(lat, lng));
+  place(e, keyOf(f.lat, f.lng));
 }
 
-export function setLocation(id: string, lat: number, lng: number, p: PublicUser): void {
-  put(id, lat, lng, p, true, Date.now(), true);
-  outLoc.set(id, [lat, lng]);
+/** 이 프로세스에 붙은 사람의 위치가 왔다. 처음 보는 사람이면 profile 이 있어야 한다 */
+export function setLocation(id: string, lat: number, lng: number, vis: Shown, profile?: PublicUser): void {
+  const e = entries.get(id);
+  const p = e?.p ?? profile;
+  if (!p) return;
+  // 다른 프로세스가 이 사람을 모를 수 있을 때는 프로필까지 통째로, 이미 알 때는 자리만 보낸다
+  const known = !!e && e.local && e.on && e.vis === vis;
+  const full: Full = { id, lat, lng, on: true, at: Date.now(), vis, p };
+  put(full, true);
+  if (known && !outFull.has(id)) outLoc.set(id, [lat, lng]);
+  else outFull.set(id, full);
+}
+
+/** 공개 범위를 바꿨다 (비공개로 바꾸면 remove 를 부른다) */
+export function setVisibility(id: string, vis: Shown): void {
+  const e = entries.get(id);
+  if (!e || e.vis === vis) return;
+  e.vis = vis;
+  outFull.set(id, { id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis, p: e.p });
 }
 
 export function setOnline(id: string, on: boolean, relay = true): void {
@@ -112,6 +152,7 @@ export function setProfile(id: string, p: PublicUser, relay = true): void {
 export function remove(id: string, relay = true): void {
   if (relay) {
     outLoc.delete(id);
+    outFull.delete(id);
     out.rm.push(id);
   }
   const e = entries.get(id);
@@ -120,43 +161,41 @@ export function remove(id: string, relay = true): void {
   entries.delete(id);
 }
 
-/** 다른 프로세스가 보낸 변경을 반영한다. 처음 보는 사람의 프로필은 loadProfile 로 가져온다 */
-export function applyRemote(w: Wire, loadProfile: (id: string) => PublicUser | null): void {
+/** 다른 프로세스가 보낸 변경을 반영한다 */
+export function applyRemote(w: Wire): void {
   const now = Date.now();
-  const upsert = (id: string, lat: number, lng: number, on: boolean, at: number) => {
-    const p = entries.get(id)?.p ?? loadProfile(id);
-    if (p) put(id, lat, lng, p, on, at, false);
-  };
-  for (let i = 0; i + 2 < w.loc.length; i += 3) upsert(w.loc[i] as string, w.loc[i + 1] as number, w.loc[i + 2] as number, true, now);
-  if (w.full) {
-    for (let i = 0; i + 4 < w.full.length; i += 5) {
-      const id = w.full[i] as string;
-      if (entries.get(id)?.local) continue; // 내가 직접 받은 위치가 더 새것이다
-      upsert(id, w.full[i + 1] as number, w.full[i + 2] as number, w.full[i + 3] === 1, w.full[i + 4] as number);
-    }
+  // 지운 것부터: 비공개로 바꿨다가 곧바로 다시 켠 사람은 rm 과 full 이 한 묶음에 함께 온다
+  for (const id of w.rm) remove(id, false);
+  for (const f of w.full) {
+    const cur = entries.get(f.id);
+    if (cur?.local && cur.at > f.at) continue; // 내가 직접 받은 위치가 더 새것이다
+    put(f, false);
+  }
+  for (let i = 0; i + 2 < w.loc.length; i += 3) {
+    const e = entries.get(w.loc[i] as string);
+    if (e) put({ id: e.id, lat: w.loc[i + 1] as number, lng: w.loc[i + 2] as number, on: true, at: now, vis: e.vis, p: e.p }, false);
   }
   for (const id of w.on) setOnline(id, true, false);
   for (const id of w.off) setOnline(id, false, false);
   for (const p of w.prof) setProfile(p.id, p, false);
-  for (const id of w.rm) remove(id, false);
 }
 
 /** 이 프로세스가 직접 받은 위치 전부 (새로 뜬 프로세스에게 건네준다). size 명씩 나눠서 */
-export function* snapshotLocal(size = 2000): Generator<Wire> {
-  let full: (string | number)[] = [];
+export function* snapshotLocal(size = 1000): Generator<Wire> {
+  let full: Full[] = [];
+  const wire = (): Wire => ({ loc: [], on: [], off: [], rm: [], prof: [], full });
   for (const e of entries.values()) {
     if (!e.local) continue;
-    full.push(e.id, e.lat, e.lng, e.on ? 1 : 0, e.at);
-    if (full.length >= size * 5) {
-      yield { loc: [], on: [], off: [], rm: [], prof: [], full };
+    full.push({ id: e.id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis: e.vis, p: e.p });
+    if (full.length >= size) {
+      yield wire();
       full = [];
     }
   }
-  if (full.length) yield { loc: [], on: [], off: [], rm: [], prof: [], full };
+  if (full.length) yield wire();
 }
 
 export const get = (id: string): Entry | undefined => entries.get(id);
-export const count = (): number => entries.size;
 
 export function forEachIn(box: Box, fn: (e: Entry) => void): void {
   const y0 = Math.floor(box.s / CELL);
@@ -182,8 +221,9 @@ export function forEachIn(box: Box, fn: (e: Entry) => void): void {
 
 /** 접속이 끊긴 지 오래된 사람을 지도에서 걷어 낸다 */
 export function sweep(maxOfflineMs: number): void {
-  const cutoff = Date.now() - maxOfflineMs;
+  const now = Date.now();
   for (const e of entries.values()) {
-    if (!e.on && e.at < cutoff) remove(e.id, false); // 모든 프로세스가 같은 기준으로 각자 걷어 낸다
+    if (!e.on && e.at < now - maxOfflineMs) remove(e.id, false); // 모든 프로세스가 같은 기준으로 각자 걷어 낸다
+    else if (e.p.statusUntil && e.p.statusUntil <= now) setProfile(e.id, { ...e.p, status: '', statusUntil: 0 }, false); // 시간이 지난 상태 글
   }
 }

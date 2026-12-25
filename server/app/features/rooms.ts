@@ -1,0 +1,174 @@
+// 대화방과 대화. 두 사람 대화방과 동네 단체방이 같은 길을 쓰고, 다른 것만 갈라진다.
+import * as db from '../../db';
+import * as moderation from '../../moderation';
+import * as push from '../../push';
+import * as storage from '../../storage';
+import { HISTORY_PAGE, MESSAGE_MAX, REACTIONS, VOICE_MAX_SEC } from '../../../shared/types';
+import type { Message } from '../../../shared/types';
+import { audience, counters, emitTo, handle, hiddenOf, io, limit, peerOf, requireRoom, requireUser, toUser, userRoom, type S } from '../io';
+import { saveChatPhoto, saveVoice } from '../media';
+import { AppError, chars, newId } from '../validate';
+import { iconOf } from './calls';
+import { leaveGroup } from './groups';
+
+/** 알림과 답장에 보일 한 줄 */
+const summary = (m: Message) =>
+  m.kind === 'image' ? '사진을 보냈어요' : m.kind === 'voice' ? '음성 메시지를 보냈어요' : chars(m.body) > 80 ? `${[...m.body].slice(0, 80).join('')}…` : m.body;
+
+/** 새 메시지를 그 방 사람들에게 전한다. 앱을 보고 있지 않은 사람에게는 푸시로 */
+async function deliver(socket: S, r: db.RoomInfo, message: Message) {
+  const uid = socket.data.uid;
+  const from = (await db.getPublicUser(uid))!;
+  const others = audience(r, uid);
+
+  if (r.kind === 'group') {
+    const payload = { message, from, patch: db.patchOf(message) };
+    emitTo(others, 'msg:new', payload);
+    socket.to(userRoom(uid)).emit('msg:new', payload);
+  } else {
+    for (const id of others) toUser(id).emit('msg:new', { message, room: await db.getRoom(r.id, id) });
+  }
+
+  const targets = (await db.pushTargets(r.id, uid)).filter((id) => others.includes(id));
+  if (!targets.length) return;
+  const payload: push.PushPayload = {
+    title: r.kind === 'group' ? r.title : from.nickname,
+    body: r.kind === 'group' ? `${from.nickname}: ${summary(message)}` : summary(message),
+    plain: '새 메시지가 왔어요',
+    tag: `room:${r.id}`,
+    url: `/?room=${encodeURIComponent(r.id)}`,
+    ...iconOf(from),
+  };
+  for (const id of targets) void push.pushToUser(id, payload, { topic: push.topicOf(r.id) });
+}
+
+export function bind(socket: S) {
+  const uid = socket.data.uid;
+  const toMyOthers = () => socket.to(userRoom(uid));
+
+  handle(socket, 'room:open', async (d) => {
+    const peer = await requireUser(d.peerId);
+    if (peer.id === uid) throw new AppError('나에게는 대화를 걸 수 없어요');
+    if (await db.isBlockedEither(uid, peer.id)) throw new AppError('대화할 수 없는 상대예요');
+    const r = await db.ensureRoom(newId(), uid, peer.id);
+    const room = await db.getRoom(r.id, uid);
+    // 같은 계정의 다른 기기에도 방이 생기게
+    toMyOthers().emit('room:upsert', { room });
+    return { room, online: await db.online.has(peer.id) };
+  });
+
+  handle(socket, 'room:history', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    const before = Number.isInteger(d.before) && d.before > 0 ? d.before : undefined;
+    const size = Number.isInteger(d.limit) ? Math.min(Math.max(1, d.limit), HISTORY_PAGE) : HISTORY_PAGE;
+    return db.listMessages(r.id, uid, before, size);
+  });
+
+  handle(socket, 'msg:send', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    if (r.kind === 'direct' && (await db.isBlockedEither(uid, peerOf(r, uid)))) throw new AppError('대화할 수 없는 상대예요');
+
+    // 답을 받기 전에 끊긴 기기가 다시 보낸 것이면, 이미 올라간 그 메시지로 답한다
+    const clientId = typeof d.clientId === 'string' && /^[\w-]{8,40}$/.test(d.clientId) ? d.clientId : null;
+    const already = async () => {
+      const message = clientId ? await db.findByClientId(r.id, uid, clientId) : null;
+      return message ? { message, room: await db.getRoom(r.id, uid) } : null;
+    };
+    const sent = await already();
+    if (sent) return sent;
+
+    limit(socket, 'msg', 30, 10_000, '너무 빠르게 보내고 있어요. 잠시만요');
+    const m: db.NewMessage = { kind: 'text', body: '', clientId };
+    if (d.kind === 'image') {
+      limit(socket, 'photo', 8, 60_000, '사진을 너무 빠르게 보내고 있어요. 잠시만요');
+      m.kind = 'image';
+      m.body = await saveChatPhoto(d.data);
+    } else if (d.kind === 'voice') {
+      limit(socket, 'voice', 10, 60_000, '음성을 너무 빠르게 보내고 있어요. 잠시만요');
+      m.kind = 'voice';
+      m.sec = Math.min(VOICE_MAX_SEC, Math.max(1, Math.round(Number(d.sec) || 1)));
+      m.body = await saveVoice(d.data);
+    } else {
+      const text = typeof d.body === 'string' ? d.body.trim() : '';
+      if (!text) throw new AppError('보낼 내용을 입력해 주세요');
+      if (chars(text) > MESSAGE_MAX) throw new AppError(`한 번에 ${MESSAGE_MAX}자까지 보낼 수 있어요`);
+      m.body = moderation.mask(text);
+    }
+    if (Number.isInteger(d.replyTo)) {
+      const target = await db.getMessage(d.replyTo);
+      // 그 사이 지워졌으면 답장 표시 없이 보낸다
+      if (target?.roomId === r.id && !['system', 'deleted'].includes(target.kind)) m.replyTo = target.id;
+    }
+
+    const message = await db.addMessage(r.id, uid, m);
+    if (!message) {
+      // 같은 메시지가 다른 연결로 간발의 차이로 먼저 들어왔다
+      if (m.kind !== 'text') storage.remove(m.body);
+      const other = await already();
+      if (other) return other;
+      throw new AppError('보내지 못했어요. 다시 시도해 주세요');
+    }
+    counters.messages++;
+    await deliver(socket, r, message);
+    const room = await db.getRoom(r.id, uid);
+    if (r.kind === 'direct') toMyOthers().emit('msg:new', { message, room });
+    return { message, room };
+  });
+
+  handle(socket, 'msg:delete', async (d) => {
+    const was = Number.isInteger(d.id) ? await db.eraseMessage(d.id, uid) : null;
+    if (!was) throw new AppError('지울 수 없는 메시지예요');
+    if (was.kind !== 'text') storage.remove(was.body);
+    const r = await db.getRoomInfo(was.roomId);
+    if (!r) return;
+    const gone = { roomId: r.id, id: was.id };
+    io.to(userRoom(uid)).emit('msg:deleted', gone);
+    if (r.kind === 'group') emitTo(audience(r, uid), 'msg:deleted', gone);
+    // 읽기 전에 지웠으면 안 읽은 개수도 하나 줄어든다
+    else for (const id of audience(r, uid)) toUser(id).emit('msg:deleted', { ...gone, unread: (await db.getRoom(r.id, id))?.unread });
+  });
+
+  handle(socket, 'msg:react', async (d) => {
+    limit(socket, 'react', 30, 10_000, '너무 빠르게 누르고 있어요. 잠시만요');
+    if (!(REACTIONS as readonly string[]).includes(d.emoji)) throw new AppError('쓸 수 없는 공감이에요');
+    const m = Number.isInteger(d.id) ? await db.getMessage(d.id) : null;
+    if (!m || !['text', 'image', 'voice'].includes(m.kind)) throw new AppError('사라진 메시지예요');
+    const r = await requireRoom(m.roomId, uid);
+    if (m.senderId !== uid && hiddenOf.get(uid)?.has(m.senderId)) throw new AppError('사라진 메시지예요');
+    const reactions = await db.react(m.id, uid, d.emoji);
+    emitTo([uid, ...audience(r, uid)], 'msg:reacted', { roomId: r.id, id: m.id, reactions });
+  });
+
+  handle(socket, 'msg:read', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    const at = Date.now();
+    db.later((c) => db.markRead(c, r.id, uid, at));
+    if (r.kind === 'direct') toUser(peerOf(r, uid)).emit('msg:read', { roomId: r.id, at });
+    toMyOthers().emit('room:read', { roomId: r.id });
+  });
+
+  socket.on('typing', async (d: { roomId?: unknown }) => {
+    if (socket.data.gated || typeof d?.roomId !== 'string') return;
+    const members = await db.roomMemberIds(d.roomId).catch((): string[] => []);
+    if (!members.includes(uid)) return;
+    const to = members.filter((id) => id !== uid && !hiddenOf.get(uid)?.has(id));
+    if (to.length) io.to(to.map(userRoom)).volatile.emit('typing', { roomId: d.roomId, userId: uid, name: socket.data.name });
+  });
+
+  handle(socket, 'room:mute', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    await db.setMuted(r.id, uid, !!d.muted);
+    io.to(userRoom(uid)).emit('room:muted', { roomId: r.id, muted: !!d.muted });
+  });
+
+  handle(socket, 'room:leave', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    if (r.kind === 'group') {
+      await leaveGroup(r, uid, socket.data.name);
+      return;
+    }
+    // 두 사람 대화방은 한 사람이 나가면 양쪽에서 사라진다
+    storage.removeAll(await db.deleteRoom(r.id));
+    emitTo(r.members, 'room:deleted', { roomId: r.id });
+  });
+}

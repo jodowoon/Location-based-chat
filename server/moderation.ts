@@ -14,6 +14,7 @@ const esc = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** 글자 사이에 끼워 넣은 띄어쓰기·기호·숫자 두 개까지는 같은 말로 본다 (씨.발, 시1발) */
 const GAP = '[\\s\\p{P}\\p{S}\\d_]{0,2}';
 
+/** 금지어를 읽어 오기 전에도 기본 목록으로는 거른다 */
 let pattern: RegExp | null = null;
 
 function build(words: string[]): RegExp | null {
@@ -23,14 +24,14 @@ function build(words: string[]): RegExp | null {
   return parts.length ? new RegExp(parts.join('|'), 'giu') : null;
 }
 
-export function reload(): void {
+export async function reload(): Promise<void> {
   try {
-    pattern = build([...BASE, ...db.words.list()]);
+    pattern = build([...BASE, ...(await db.words.list())]);
   } catch (e) {
     console.error('[moderation]', e);
   }
 }
-reload();
+await reload();
 
 export function contains(text: string): boolean {
   if (!pattern) return false;

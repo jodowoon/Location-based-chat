@@ -14,7 +14,10 @@
     "typecheck": "tsc --noEmit",
     "check": "npm run -s typecheck && npm test",
     "e2e": "node e2e/run.mjs",
-    "test:pg": "tsx server/tools/smoke.ts pg"
+    "test:pg": "tsx server/tools/smoke.ts pg",
+    "restore": "tsx server/tools/restore.ts",
+    "migrate": "tsx server/tools/migrate.ts",
+    "move": "tsx server/tools/move.ts"
   },
   "dependencies": {
     "aws4fetch": "^1.0.20",
@@ -36,7 +39,6 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.4",
-    "@electric-sql/pglite-socket": "^0.3.5",
     "@types/better-sqlite3": "^9.6.0",
     "@types/compression": "^1.8.1",
     "@types/express": "^5.0.6",
