@@ -1,0 +1,35 @@
+{
+  "name": "곁",
+  "short_name": "곁",
+  "description": "지도에서 가까운 사람을 찾아 바로 이야기하는 위치 기반 채팅",
+  "lang": "ko",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F8F6FE",
+  "theme_color": "#6B4DE6",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ],
+  "id": "/",
+  "scope": "/",
+  "categories": [
+    "social"
+  ]
+}

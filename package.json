@@ -1,0 +1,47 @@
+{
+  "name": "gyeot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n server,web \"tsx watch server/index.ts\" \"vite\"",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx server/index.ts",
+    "bots": "tsx server/tools/bots.ts",
+    "test": "tsx server/tools/smoke.ts",
+    "backup": "tsx server/tools/backup.ts",
+    "load": "tsx server/tools/load.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "compression": "^1.8.2",
+    "express": "^5.3.0",
+    "leaflet": "^1.9.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "selfsigned": "^5.5.0",
+    "socket.io": "^4.8.4",
+    "socket.io-adapter": "^2.5.9",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.23.16",
+    "web-push": "^4.0.0",
+    "zustand": "^5.1.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/compression": "^1.8.1",
+    "@types/express": "^5.0.6",
+    "@types/leaflet": "^1.9.23",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/web-push": "^3.6.4",
+    "@vitejs/plugin-react": "^6.4.0",
+    "concurrently": "^9.2.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,18 @@
+# 정식 HTTPS 인증서를 자동으로 받아 갱신하고, 들어온 요청을 앱으로 넘긴다.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# 감시 수치는 밖에서 읽지 못하게 한다 (서버 안에서 http://app:3000/metrics 로 읽는다)
+	@metrics path /metrics
+	respond @metrics 404
+
+	reverse_proxy app:3000 {
+		# 웹소켓 연결은 오래 열려 있다. 서버를 새로 올릴 때 기존 연결이 정리될 시간을 준다
+		stream_close_delay 10s
+	}
+}
+
+# 통화 중계 서버가 쓸 인증서를 받아 두기 위한 자리
+turn.{$DOMAIN} {
+	respond "ok" 200
+}

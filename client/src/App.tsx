@@ -1,0 +1,125 @@
+import { lazy, Suspense, useEffect } from 'react';
+import CallOverlay from './components/CallOverlay';
+import { ConfirmDialog, Toasts } from './components/Overlays';
+import ProfileSheet from './components/ProfileSheet';
+import TabBar from './components/TabBar';
+import { startGeo } from './geo';
+import ChatRoom from './screens/ChatRoom';
+import ChatsScreen from './screens/ChatsScreen';
+import FriendsScreen from './screens/FriendsScreen';
+import MapScreen from './screens/MapScreen';
+import Onboarding from './screens/Onboarding';
+import SettingsScreen from './screens/SettingsScreen';
+import { ConsentGate, SuspendedScreen } from './screens/Gates';
+import { LEGAL_TITLES, type LegalDocId } from './legalIndex';
+import LegalSheet from './components/LegalSheet';
+import ReportSheet from './components/ReportSheet';
+import PhotoViewer from './components/PhotoViewer';
+import { connectSocket } from './socket';
+import { useStore, openLegal } from './store';
+
+// 스토어 심사와 외부 안내용: /?legal=privacy 처럼 열면 로그인 없이 약관을 바로 보여 준다
+const linkedDoc = new URLSearchParams(location.search).get('legal');
+if (linkedDoc && linkedDoc in LEGAL_TITLES) openLegal(linkedDoc as LegalDocId);
+
+// 운영자 화면은 운영자만 쓰므로 필요할 때 내려받는다
+const AdminScreen = lazy(() => import('./screens/AdminScreen'));
+
+export default function App() {
+  const token = useStore((s) => s.token);
+  const ready = useStore((s) => s.ready);
+  const tab = useStore((s) => s.tab);
+  const openRoomId = useStore((s) => s.openRoomId);
+  const suspended = useStore((s) => s.suspended);
+  const gated = useStore((s) => !!s.me && (s.me.needsConsent || s.me.needsBirthDate));
+  const adminOpen = useStore((s) => s.adminOpen);
+
+  useEffect(() => {
+    const t = useStore.getState().token;
+    if (t) connectSocket(t);
+  }, []);
+
+  useEffect(() => {
+    if (ready && !gated) startGeo();
+  }, [ready, gated]);
+
+  if (suspended) {
+    return (
+      <div className="app">
+        <SuspendedScreen />
+      </div>
+    );
+  }
+
+  if (!token) {
+    return (
+      <div className="app">
+        <Onboarding />
+        <LegalSheet />
+        <Toasts />
+      </div>
+    );
+  }
+
+  if (!ready) {
+    return (
+      <div className="app">
+        <div className="splash">
+          <span className="splash-dot" />
+          <p>연결하는 중이에요</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (gated) {
+    return (
+      <div className="app">
+        <ConsentGate />
+        <LegalSheet />
+        <ConfirmDialog />
+        <Toasts />
+      </div>
+    );
+  }
+
+  return (
+    <div className="app">
+      <main className="views">
+        {/* 지도는 한 번 만든 뒤 계속 살려 둔다 — 탭을 오갈 때마다 다시 그리지 않도록 */}
+        <div className="view" hidden={tab !== 'map'}>
+          <MapScreen active={tab === 'map'} />
+        </div>
+        {tab === 'chats' && (
+          <div className="view">
+            <ChatsScreen />
+          </div>
+        )}
+        {tab === 'friends' && (
+          <div className="view">
+            <FriendsScreen />
+          </div>
+        )}
+        {tab === 'me' && (
+          <div className="view">
+            <SettingsScreen />
+          </div>
+        )}
+      </main>
+      <TabBar />
+      {openRoomId && <ChatRoom key={openRoomId} roomId={openRoomId} />}
+      <ProfileSheet />
+      {adminOpen && (
+        <Suspense fallback={null}>
+          <AdminScreen />
+        </Suspense>
+      )}
+      <ReportSheet />
+      <LegalSheet />
+      <PhotoViewer />
+      <ConfirmDialog />
+      <CallOverlay />
+      <Toasts />
+    </div>
+  );
+}

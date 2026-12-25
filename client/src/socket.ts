@@ -1,0 +1,142 @@
+import { io, type Socket } from 'socket.io-client';
+import type { InitPayload, Message, PublicUser, Room, Suspended } from '../../shared/types';
+import * as st from './store';
+import { useStore } from './store';
+import { bindCallEvents, dropCall, ringFromInit } from './call';
+import { previewOf } from './util';
+import { resendLocation } from './geo';
+import { openPending, reportVisibility, syncPush } from './push';
+
+let socket: Socket | null = null;
+
+export const getSocket = () => socket;
+
+export function connectSocket(token: string) {
+  socket?.close();
+  // 웹소켓만 쓴다 — 서버가 여러 프로세스로 나뉘어 있어도 연결 하나가 한 프로세스에 그대로 붙는다
+  const s = (socket = io({ auth: { token }, transports: ['websocket'], reconnectionDelayMax: 4000, randomizationFactor: 0.8 }));
+
+  s.on('connect_error', (err: Error & { data?: { suspended?: Suspended } }) => {
+    // 서버가 이 열쇠를 모른다 → 처음 화면으로
+    if (err.message === 'unauthorized') {
+      s.close();
+      st.resetSession();
+    } else if (err.message === 'suspended') {
+      s.close();
+      st.resetSession();
+      useStore.setState({ suspended: err.data?.suspended ?? { until: 0, reason: '' } });
+    }
+  });
+  s.on('disconnect', () => {
+    useStore.setState({ connected: false });
+    dropCall();
+  });
+
+  s.on('init', (p: InitPayload) => {
+    st.applyInit(p);
+    resendLocation();
+    reportVisibility();
+    if (p.me.needsConsent || p.me.needsBirthDate) return; // 약관에 동의한 뒤 다시 받는다
+    void syncPush();
+    openPending();
+    ringFromInit(p.ringing);
+    const open = useStore.getState().openRoomId;
+    if (open) loadHistory(open);
+  });
+
+  // 다른 기기에서 약관에 동의했다 → 이 기기도 풀린다
+  s.on('consent:done', () => {
+    const me = useStore.getState().me;
+    if (me && (me.needsConsent || me.needsBirthDate)) s.disconnect().connect();
+  });
+
+  s.on('suspended', (d: Suspended) => {
+    s.close();
+    st.resetSession();
+    useStore.setState({ suspended: d });
+  });
+  s.on('notice', ({ text }: { text: string }) => st.toast(text));
+
+  s.on('room:upsert', ({ room }: { room: Room }) => st.upsertRoom(room));
+
+  s.on('msg:new', ({ message, room }: { message: Message; room: Room }) => {
+    const state = useStore.getState();
+    const mine = message.senderId === state.me?.id;
+    const watching = state.openRoomId === room.id && document.visibilityState === 'visible';
+    st.upsertRoom(watching ? { ...room, unread: 0 } : room);
+    st.addMessage(message);
+    st.setTyping(room.id, 0);
+    if (mine) return;
+    if (watching) send('msg:read', { roomId: room.id });
+    else if (message.kind !== 'call' || JSON.parse(message.body).result === 'missed') {
+      st.toast(previewOf(message, false), 'message', { title: room.peer.nickname, user: room.peer, roomId: room.id });
+      navigator.vibrate?.(40);
+    }
+  });
+
+  s.on('msg:read', ({ roomId, at }: { roomId: string; at: number }) => st.patchRoom(roomId, { peerReadAt: at }));
+  s.on('room:read', ({ roomId }: { roomId: string }) => st.patchRoom(roomId, { unread: 0 }));
+  s.on('typing', ({ roomId }: { roomId: string }) => st.setTyping(roomId, Date.now() + 3000));
+
+  s.on('room:deleted', ({ roomId, expired }: { roomId: string; expired?: boolean }) => {
+    const state = useStore.getState();
+    if (state.openRoomId === roomId) {
+      st.toast(expired ? '24시간이 지나 대화방이 사라졌어요' : '대화방이 사라졌어요');
+    }
+    st.removeRoom(roomId);
+  });
+
+  s.on('friend:request', ({ from }: { from: PublicUser }) => {
+    st.addRequestIn(from);
+    st.toast(`${from.nickname}님이 친구 요청을 보냈어요`);
+  });
+  s.on('friend:sent', ({ userId }: { userId: string }) => st.addRequestOut(userId));
+  s.on('friend:added', ({ friend, online }) => {
+    st.addFriend(friend, online);
+    st.toast(`${friend.nickname}님과 친구가 되었어요`);
+  });
+  s.on('friend:cleared', ({ userId }: { userId: string }) => st.clearRequest(userId));
+  s.on('friend:removed', ({ userId }: { userId: string }) => st.removeFriend(userId));
+  s.on('blocked:list', ({ blocked }: { blocked: PublicUser[] }) => useStore.setState({ blocked }));
+
+  s.on('user:online', ({ id, on }: { id: string; on: boolean }) => st.setOnline(id, on));
+  s.on('user:update', ({ user }: { user: PublicUser }) => st.updateUser(user));
+  s.on('user:gone', ({ userId }: { userId: string }) => st.forgetUser(userId));
+  s.on('me:update', ({ me }) => useStore.setState({ me }));
+
+  bindCallEvents(s);
+}
+
+export function disconnectSocket() {
+  socket?.close();
+  socket = null;
+}
+
+/** 답을 기다리지 않는 전송 */
+export function send(event: string, data: unknown = {}) {
+  socket?.emit(event, data);
+}
+
+/** 답을 받는 요청. 실패하면 사용자에게 보여 줄 말이 담긴 오류를 던진다 */
+export async function ask<T = Record<string, any>>(event: string, data: unknown = {}): Promise<T> {
+  if (!socket?.connected) throw new Error('연결이 끊겼어요. 잠시 뒤 다시 시도해 주세요');
+  let res: any;
+  try {
+    res = await socket.timeout(8000).emitWithAck(event, data);
+  } catch {
+    throw new Error('응답이 없어요. 연결 상태를 확인해 주세요');
+  }
+  if (!res?.ok) throw Object.assign(new Error(res?.error ?? '요청을 처리하지 못했어요'), { code: res?.code });
+  return res as T;
+}
+
+export async function loadHistory(roomId: string) {
+  try {
+    const { messages } = await ask<{ messages: Message[] }>('room:history', { roomId });
+    st.setMessages(roomId, messages);
+    send('msg:read', { roomId });
+    st.patchRoom(roomId, { unread: 0 });
+  } catch (e) {
+    st.toast((e as Error).message, 'error');
+  }
+}
