@@ -5,3 +5,6 @@ docs
 *.log
 .env
 .DS_Store
+e2e
+.git
+.github

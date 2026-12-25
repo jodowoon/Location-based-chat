@@ -61,6 +61,11 @@ try {
     const badge = await page.evaluate(() => 'setAppBadge' in navigator);
     console.log('  앱 아이콘 개수 표시를 지원하는 브라우저:', badge);
     // 전화도 알림으로 온다
+    // (전화는 서로 말한 뒤에만 걸 수 있으므로 받는 쪽도 다른 연결로 한마디 한다)
+    const mine = io(BASE, { auth: { token: await page.evaluate(() => localStorage.getItem('locchat.token')) }, transports: ['websocket'] });
+    await new Promise((r) => mine.once('init', r));
+    await mine.emitWithAck('msg:send', { roomId: opened.room.id, body: '네, 잘 왔어요' });
+    mine.close();
     const invited = await sock.emitWithAck('call:invite', { peerId: target.id, kind: 'audio' });
     const callNotes = await page.evaluate(async () => {
       const reg = await navigator.serviceWorker.ready;
