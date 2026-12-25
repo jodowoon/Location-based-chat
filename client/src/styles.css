@@ -3618,6 +3618,16 @@ button:disabled {
   font-size: 13.5px;
 }
 
+.devices-entry b,
+.devices-entry small {
+  display: block;
+}
+
+.devices-entry small {
+  margin-top: 3px;
+  line-height: 1.5;
+}
+
 .pin-reset {
   margin: 0 0 18px;
   padding: 14px 16px 16px;
