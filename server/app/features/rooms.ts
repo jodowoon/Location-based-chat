@@ -5,7 +5,7 @@ import * as push from '../../push';
 import * as storage from '../../storage';
 import { HISTORY_PAGE, MESSAGE_MAX, REACTIONS, VOICE_MAX_SEC } from '../../../shared/types';
 import type { Message } from '../../../shared/types';
-import { audience, counters, emitTo, handle, hiddenOf, io, limit, peerOf, requireRoom, requireUser, toUser, userRoom, type S } from '../io';
+import { audience, counters, emitTo, handle, hiddenOf, io, limit, peerOf, requireRoom, requireUser, toUser, tooFast, userRoom, type S } from '../io';
 import { saveChatPhoto, saveVoice } from '../media';
 import { AppError, chars, newId } from '../validate';
 import { iconOf } from './calls';
@@ -22,11 +22,18 @@ async function deliver(socket: S, r: db.RoomInfo, message: Message) {
   const others = audience(r, uid);
 
   if (r.kind === 'group') {
-    const payload = { message, from, patch: db.patchOf(message) };
-    emitTo(others, 'msg:new', payload);
-    socket.to(userRoom(uid)).emit('msg:new', payload);
+    const send = (ids: string[], m: Message) => emitTo(ids, 'msg:new', { message: m, from, patch: db.patchOf(m) });
+    if (message.replyTo) {
+      // 인용한 글을 볼 수 없는 사람(그 뒤에 들어왔거나 그 사람과 차단한 사이)에게는 인용을 비워서 보낸다
+      const can = new Set(await db.viewersOf(message.replyTo.id));
+      send(others.filter((id) => can.has(id)), message);
+      send(others.filter((id) => !can.has(id)), { ...message, replyTo: { ...message.replyTo, kind: 'deleted', body: '' } });
+    } else send(others, message);
+    socket.to(userRoom(uid)).emit('msg:new', { message, from, patch: db.patchOf(message) });
   } else {
     for (const id of others) toUser(id).emit('msg:new', { message, room: await db.getRoom(r.id, id) });
+    // 처음 말을 건넨 순간부터 상대가 내 접속 여부를 알 수 있다
+    if (!r.canFriend) emitTo(others, 'user:online', { id: uid, on: true });
   }
 
   const targets = (await db.pushTargets(r.id, uid)).filter((id) => others.includes(id));
@@ -54,7 +61,7 @@ export function bind(socket: S) {
     const room = await db.getRoom(r.id, uid);
     // 같은 계정의 다른 기기에도 방이 생기게
     toMyOthers().emit('room:upsert', { room });
-    return { room, online: await db.online.has(peer.id) };
+    return { room, online: (await db.mayKnowOnline(uid, peer.id)) && (await db.online.has(peer.id)) };
   });
 
   handle(socket, 'room:history', async (d) => {
@@ -101,7 +108,7 @@ export function bind(socket: S) {
       m.body = moderation.mask(text);
     }
     if (Number.isInteger(d.replyTo)) {
-      const target = await db.getMessage(d.replyTo);
+      const target = await db.getMessageFor(uid, d.replyTo);
       // 그 사이 지워졌으면 답장 표시 없이 보낸다
       if (target?.roomId === r.id && !['system', 'deleted'].includes(target.kind)) m.replyTo = target.id;
     }
@@ -137,10 +144,9 @@ export function bind(socket: S) {
   handle(socket, 'msg:react', async (d) => {
     limit(socket, 'react', 30, 10_000, '너무 빠르게 누르고 있어요. 잠시만요');
     if (!(REACTIONS as readonly string[]).includes(d.emoji)) throw new AppError('쓸 수 없는 공감이에요');
-    const m = Number.isInteger(d.id) ? await db.getMessage(d.id) : null;
+    const m = Number.isInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
     if (!m || !['text', 'image', 'voice'].includes(m.kind)) throw new AppError('사라진 메시지예요');
     const r = await requireRoom(m.roomId, uid);
-    if (m.senderId !== uid && hiddenOf.get(uid)?.has(m.senderId)) throw new AppError('사라진 메시지예요');
     const reactions = await db.react(m.id, uid, d.emoji);
     emitTo([uid, ...audience(r, uid)], 'msg:reacted', { roomId: r.id, id: m.id, reactions });
   });
@@ -154,7 +160,7 @@ export function bind(socket: S) {
   });
 
   socket.on('typing', async (d: { roomId?: unknown }) => {
-    if (socket.data.gated || typeof d?.roomId !== 'string') return;
+    if (socket.data.gated || typeof d?.roomId !== 'string' || tooFast(uid, 'typing', 20, 10_000)) return;
     const members = await db.roomMemberIds(d.roomId).catch((): string[] => []);
     if (!members.includes(uid)) return;
     const to = members.filter((id) => id !== uid && !hiddenOf.get(uid)?.has(id));

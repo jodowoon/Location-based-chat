@@ -1,25 +1,39 @@
 // 실제 푸시 확인: Chrome 이 구독하고 → 서버가 브라우저 회사의 푸시 서비스로 보내고 → 서비스 워커가 알림을 띄우는 데까지.
+// 휴대폰에서 쓰는 주소(https://와이파이 주소)로 연다 — 설치한 인증서를 믿는 기기처럼, 이 서버의 인증서만 믿게 해 둔다.
 // 바깥 서비스를 거치므로 자동 검사에는 넣지 않고 손으로 돌린다: npm run e2e:push
 import { chromium } from 'playwright-core';
+import crypto from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { io } from 'socket.io-client';
-import { TMP, build, chromeOptions, cleanup, reporter, startServer } from './common.mjs';
+import { TMP, build, chromeOptions, cleanup, reporter, startServer, tokenOf } from './common.mjs';
 
 build();
-const server = await startServer(3101);
-const BASE = server.base;
-const post = async (p, body) => (await fetch(BASE + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+const server = await startServer(3101, { HTTPS_PORT: '3102' });
+const local = server.base; // 말을 거는 쪽은 이 컴퓨터에서
+const ip = Object.values(os.networkInterfaces()).flat().find((n) => n.family === 'IPv4' && !n.internal)?.address ?? '127.0.0.1';
+const BASE = `https://${ip}:3102`;
+const spki = await new Promise((resolve) => {
+  const s = tls.connect({ host: ip, port: 3102, rejectUnauthorized: false }, () => {
+    const key = new crypto.X509Certificate(s.getPeerCertificate().raw).publicKey.export({ type: 'spki', format: 'der' });
+    s.end();
+    resolve(crypto.createHash('sha256').update(key).digest('base64'));
+  });
+});
+const post = async (p, body) => (await fetch(local + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
 const { ok, finish } = reporter();
 // 푸시는 시크릿 창에서 되지 않아 임시 프로필을 따로 만든다
 const ctx = await chromium.launchPersistentContext(path.join(TMP, 'profile'), {
   ...chromeOptions, headless: true, viewport: { width: 390, height: 844 }, locale: 'ko-KR',
   geolocation: { latitude: 37.5665, longitude: 126.978 }, permissions: ['geolocation', 'notifications'],
-  args: ['--use-mock-keychain', '--password-store=basic'],
+  args: ['--use-mock-keychain', '--password-store=basic', `--ignore-certificate-errors-spki-list=${spki}`],
 });
 try {
   const page = ctx.pages()[0] ?? (await ctx.newPage());
   const logs = []; page.on('console', (m) => logs.push(m.text()));
   await page.goto(BASE);
+  console.log('  접속한 주소:', page.url());
   await page.fill('#phone', '010-5555-0001'); await page.click('.onboarding .btn');
   await page.fill('#code', await page.locator('.dev-note b').innerText());
   await page.fill('#birth', '19950505'); await page.locator('.consent-all input').click(); await page.click('.onboarding .btn');
@@ -37,7 +51,7 @@ try {
     const s1 = await post('/api/auth/request', { phone: '01055550002' });
     const v1 = await post('/api/auth/verify', { phone: '01055550002', code: s1.devCode });
     const b = await post('/api/auth/signup', { ticket: v1.ticket, nickname: '나래', birthDate: '1995-05-05', agree: { terms: true, privacy: true, location: true, age14: true } });
-    const sock = io(BASE, { auth: { token: b.token }, transports: ['websocket'] });
+    const sock = io(local, { auth: { token: b.token }, transports: ['websocket'] });
     await new Promise((r) => sock.once('init', r));
     // A 의 id 는 지도에서 찾는다
     await new Promise((r) => setTimeout(r, 1500));
@@ -62,7 +76,7 @@ try {
     console.log('  앱 아이콘 개수 표시를 지원하는 브라우저:', badge);
     // 전화도 알림으로 온다
     // (전화는 서로 말한 뒤에만 걸 수 있으므로 받는 쪽도 다른 연결로 한마디 한다)
-    const mine = io(BASE, { auth: { token: await page.evaluate(() => localStorage.getItem('locchat.token')) }, transports: ['websocket'] });
+    const mine = io(local, { auth: { token: await tokenOf(page) }, transports: ['websocket'] });
     await new Promise((r) => mine.once('init', r));
     await mine.emitWithAck('msg:send', { roomId: opened.room.id, body: '네, 잘 왔어요' });
     mine.close();

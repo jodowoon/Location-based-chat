@@ -3,6 +3,9 @@ import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import type { MapTiles } from '../shared/types';
 
+// 서버가 만드는 모든 파일(대화 DB, 열쇠, 사진, 백업)은 이 컴퓨터의 다른 계정이 읽지 못하게 한다
+process.umask(0o077);
+
 const num = (v: string | undefined, d: number) => (v && !Number.isNaN(Number(v)) ? Number(v) : d);
 
 export const PORT = num(process.env.PORT, 3000);
@@ -11,6 +14,8 @@ export const HTTPS_PORT = num(process.env.HTTPS_PORT, 3443);
 /** 어느 폴더에서 실행하든 같은 곳을 보도록 프로젝트 폴더를 기준으로 삼는다 */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
+/** 열쇠(secret.key, 푸시 열쇠, 인증서)를 두는 곳. 자료와 다른 디스크나 볼륨에 두면, 자료만 새어 나갔을 때 내용을 풀 수 없다 */
+export const KEY_DIR = process.env.KEY_DIR ? path.resolve(process.env.KEY_DIR) : DATA_DIR;
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 /** 화면 파일이 있는 곳. 검사할 때는 켜져 있는 서버의 화면을 건드리지 않도록 다른 곳을 쓴다 */
 export const DIST_DIR = process.env.DIST_DIR ? path.resolve(process.env.DIST_DIR) : path.join(ROOT, 'client/dist');
@@ -33,15 +38,35 @@ export const CALL_GRACE_MS = num(process.env.CALL_GRACE_MS, 25_000);
 /** 로그인한 채로 이만큼 쓰지 않은 기기는 다시 인증해야 한다 */
 export const SESSION_KEEP_MS = num(process.env.SESSION_KEEP_DAYS, 90) * 86_400_000;
 
+/** 계속 쓰고 있어도 이만큼 지난 로그인은 다시 인증해야 한다 */
+export const SESSION_MAX_MS = 365 * 86_400_000;
+
+// ───────── 접속을 받는 주소
+
+/** 이 서비스의 주소(쉼표로 구분, 예: gyeot.example.com). 주면 이 이름으로 온 요청만 받는다. 비어 있으면 집 안 주소와 localhost 만(운영에서는 모두) */
+export const PUBLIC_HOSTS = (process.env.PUBLIC_HOSTS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+
 /** 휴대폰 인증번호 */
 export const OTP_TTL_MS = 3 * 60 * 1000;
 export const OTP_RESEND_MS = 30 * 1000;
 export const OTP_MAX_TRIES = 5;
+/** 한 번호가 한 곳에서 하루에 받을 수 있는 인증번호 수 (번호 전체로는 이것의 세 배) */
+export const OTP_PER_DAY = 10;
+/** 2단계 비밀번호: 잇달아 틀릴 수 있는 횟수와, 넘었을 때 기다리는 시간 */
+export const PIN_MAX_TRIES = 5;
+export const PIN_LOCK_MS = 60 * 60 * 1000;
+/** 2단계 비밀번호를 잊어 초기화를 부탁한 뒤 풀리기까지. 그동안 본인의 다른 기기에 알린다 */
+export const PIN_RESET_MS = num(process.env.PIN_RESET_MS, 7 * 86_400_000);
+/** 운영자는 2단계 비밀번호를 확인한 뒤 이만큼만 운영자 화면을 쓸 수 있다 */
+export const ADMIN_PIN_MS = 12 * 60 * 60 * 1000;
 /** 인증 뒤 닉네임을 정하기까지 주는 시간 */
 export const SIGNUP_TICKET_MS = 10 * 60 * 1000;
 
 /** 푸시 서비스(구글·애플)가 문제가 생겼을 때 연락할 운영자 주소. 출시 전에 실제 주소로 바꾼다 */
 export const VAPID_SUBJECT = process.env.VAPID_SUBJECT ?? 'mailto:admin@example.com';
+
+/** 푸시를 보내도 되는 곳을 더할 때 (주소:포트, 쉼표로 구분). 구글·애플·모질라·마이크로소프트는 늘 허락한다 */
+export const PUSH_HOSTS = (process.env.PUSH_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 
 // ───────── 여러 프로세스
 
@@ -104,6 +129,12 @@ export const TURN_SECRET = process.env.TURN_SECRET ?? '';
 export const TURN_USERNAME = process.env.TURN_USERNAME ?? '';
 export const TURN_CREDENTIAL = process.env.TURN_CREDENTIAL ?? '';
 
+/**
+ * 통화는 원래 두 기기가 직접 이어져 서로의 인터넷 주소(IP)가 드러난다. 중계 서버가 있으면 늘 그것을 거치게 해 감춘다.
+ * CALL_DIRECT=1 이면 직접 잇는 것을 허락한다(중계 비용은 줄지만 상대에게 주소가 보인다).
+ */
+export const CALL_RELAY_ONLY = TURN_URLS.length > 0 && !!(TURN_SECRET || TURN_USERNAME) && process.env.CALL_DIRECT !== '1';
+
 // ───────── 지도
 
 export const MAP_TILES: MapTiles = {
@@ -119,6 +150,8 @@ export const MAP_TILES: MapTiles = {
 export const ADMIN_PHONES = (process.env.ADMIN_PHONES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 /** 처리한 신고와 그 증거를 보관하는 기간 */
 export const REPORT_KEEP_MS = num(process.env.REPORT_KEEP_DAYS, 90) * 86_400_000;
+/** 운영자가 무엇을 열어 보고 처리했는지 적은 기록을 보관하는 기간 */
+export const ADMIN_LOG_KEEP_MS = 365 * 86_400_000;
 /** 위치정보 수집·이용·제공 사실 확인자료 보관 기간 (위치정보법: 6개월 이상) */
 export const LOCATION_LOG_KEEP_MS = num(process.env.LOCATION_LOG_KEEP_DAYS, 186) * 86_400_000;
 

@@ -33,6 +33,8 @@ export interface Me extends PublicUser {
   needsConsent: boolean;
   /** 생년월일을 아직 받지 못했다 (약관 동의 화면에서 함께 받는다) */
   needsBirthDate: boolean;
+  /** 2단계 비밀번호를 정해 두었는가 */
+  hasPin: boolean;
   isAdmin: boolean;
 }
 
@@ -162,6 +164,8 @@ export interface InitPayload {
   serverTime: number;
   ttlMs: number;
   iceServers: IceServer[];
+  /** 통화를 늘 중계 서버로 이어 서로의 인터넷 주소를 감춘다 */
+  relayOnly: boolean;
   /** 푸시 알림 구독에 쓰는 서버 공개 열쇠 */
   pushKey: string;
   mapTiles: MapTiles;
@@ -236,6 +240,9 @@ export const HISTORY_PAGE = 60;
 
 export const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏'] as const;
 
+/** 2단계 비밀번호는 숫자 여섯 자리 */
+export const PIN_LENGTH = 6;
+
 export const TAGS_MAX = 5;
 export const INTERESTS = [
   '커피', '맛집', '산책', '러닝', '등산', '자전거', '운동', '헬스',
@@ -244,7 +251,7 @@ export const INTERESTS = [
 ] as const;
 
 /** 약관 판. 약관 내용을 바꾸면 이 값을 올린다 — 모든 사람이 다음 접속 때 다시 동의하게 된다 */
-export const LEGAL_VERSION = '2026-12-25.2';
+export const LEGAL_VERSION = '2026-12-25.3';
 /** 가입할 수 있는 가장 어린 나이(만) */
 export const MIN_AGE = 14;
 /** 이 날짜가 지나면 사실상 풀리지 않는 정지(영구 정지)를 뜻한다 */
@@ -323,6 +330,15 @@ export interface AdminStats {
   openErrors: number;
   workers: { node: string; slot: number; sockets: number; lagMs: number; rssMb: number; upSec: number }[];
   messagesPerMin: number;
+}
+
+/** 운영자가 한 일. 운영자끼리 서로 볼 수 있다 */
+export interface AdminLog {
+  id: number;
+  admin: string;
+  action: string;
+  target: string;
+  at: number;
 }
 
 export type AdminAction = 'none' | 'warn' | 'suspend7' | 'suspend30' | 'ban';

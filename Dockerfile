@@ -10,16 +10,16 @@ COPY . .
 RUN npm run build && npm prune --omit=dev
 
 FROM node:20-bookworm-slim
-ENV NODE_ENV=production PORT=3000 HTTPS_PORT=0 DATA_DIR=/data TRUST_PROXY=1
+ENV NODE_ENV=production PORT=3000 HTTPS_PORT=0 DATA_DIR=/data KEY_DIR=/keys TRUST_PROXY=1
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/client/dist ./client/dist
 COPY --from=build /app/server ./server
 COPY --from=build /app/shared ./shared
 COPY --from=build /app/package.json /app/tsconfig.json ./
-RUN mkdir -p /data && chown node:node /data
+RUN mkdir -p /data /keys && chown node:node /data /keys && chmod 700 /data /keys
 USER node
-VOLUME /data
+VOLUME /data /keys
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
 # 주 프로세스가 SIGTERM 을 받아 작업 프로세스를 차례로 끝낸다

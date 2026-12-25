@@ -4,6 +4,7 @@ import { ConfirmDialog, Toasts } from './components/Overlays';
 import ProfileSheet from './components/ProfileSheet';
 import DevicesSheet from './components/DevicesSheet';
 import NearbySheet from './components/NearbySheet';
+import PinSheet from './components/PinSheet';
 import { TagFilterSheet } from './components/Tags';
 import { VisibilitySheet } from './components/Visibility';
 import TabBar from './components/TabBar';
@@ -30,7 +31,7 @@ if (linkedDoc && linkedDoc in LEGAL_TITLES) openLegal(linkedDoc as LegalDocId);
 const AdminScreen = lazy(() => import('./screens/AdminScreen'));
 
 export default function App() {
-  const token = useStore((s) => s.token);
+  const signedIn = useStore((s) => s.signedIn);
   const ready = useStore((s) => s.ready);
   const tab = useStore((s) => s.tab);
   const openRoomId = useStore((s) => s.openRoomId);
@@ -40,8 +41,7 @@ export default function App() {
   const sheet = useStore((s) => s.sheet);
 
   useEffect(() => {
-    const t = useStore.getState().token;
-    if (t) connectSocket(t);
+    if (useStore.getState().signedIn) connectSocket();
   }, []);
 
   useEffect(() => {
@@ -56,11 +56,12 @@ export default function App() {
     );
   }
 
-  if (!token) {
+  if (!signedIn) {
     return (
       <div className="app">
         <Onboarding />
         <LegalSheet />
+        <ConfirmDialog />
         <Toasts />
       </div>
     );
@@ -123,6 +124,7 @@ export default function App() {
           <AdminScreen />
         </Suspense>
       )}
+      {sheet === 'pin' && <PinSheet />}
       <ReportSheet />
       <LegalSheet />
       <PhotoViewer />

@@ -1,7 +1,13 @@
 // 화면 위에 잠깐 뜨는 것들: 알림 띠와 확인 창
 import { enterRoom } from '../actions';
-import { closeDialog, dismissToast, useStore } from '../store';
+import { closeDialog, dismissToast, openAdmin, openSheet, useStore } from '../store';
 import Avatar from './Avatar';
+
+/** 보안 알림에서: 운영자 화면이나 대화방을 보고 있었더라도 기기 창이 보이게 한다 */
+function showDevices() {
+  openAdmin(false);
+  openSheet('devices');
+}
 
 export function Toasts() {
   const toasts = useStore((s) => s.toasts);
@@ -26,6 +32,12 @@ export function Toasts() {
         ) : (
           <div key={t.id} className={`toast ${t.kind === 'error' ? 'toast-error' : ''}`} onClick={() => dismissToast(t.id)}>
             {t.text}
+            {t.stay && (
+              <span className="toast-actions">
+                <button onClick={showDevices}>로그인한 기기 보기</button>
+                <button>닫기</button>
+              </span>
+            )}
           </div>
         ),
       )}

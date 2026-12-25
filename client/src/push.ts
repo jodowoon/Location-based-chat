@@ -1,16 +1,17 @@
 // 푸시 알림: 이 기기에서 켜고 끄기, 알림을 눌러 들어왔을 때 대화방 열기
 import { enterRoom } from './actions';
 import { ask, send } from './socket';
-import { setTab, toast, useStore } from './store';
+import { openSheet, setTab, toast, useStore } from './store';
 
 export type PushState =
   | 'unsupported' // 이 브라우저는 푸시를 지원하지 않는다
+  | 'needs-cert' // 집 안 서버의 인증서를 이 기기가 아직 믿지 않는다 (/install)
   | 'needs-install' // 아이폰: 홈 화면에 추가한 뒤에만 쓸 수 있다
   | 'denied' // 사용자가 브라우저에서 알림을 막아 두었다
   | 'off'
   | 'on';
 
-const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+export const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
 const standalone =
   window.matchMedia?.('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
 
@@ -32,21 +33,29 @@ const sameKey = (a: ArrayBuffer | null, b: Uint8Array) => {
 
 const setState = (pushState: PushState) => useStore.setState({ pushState });
 
-async function register(): Promise<ServiceWorkerRegistration | null> {
+/** 이 컴퓨터에서 직접 켠 서버의 주소인가 (정식 주소에는 인증서를 따로 설치할 일이 없다) */
+const homeServer = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)[\d.]+$|\.local$/.test(location.hostname);
+
+/** 알림을 받을 준비를 한다. 할 수 없으면 왜 안 되는지를 돌려준다 */
+async function register(): Promise<ServiceWorkerRegistration | PushState> {
   if (registration) return registration;
-  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return null;
+  const missing: PushState = isIos && !standalone ? 'needs-install' : 'unsupported';
+  if (!('serviceWorker' in navigator)) return homeServer ? 'needs-cert' : missing;
   try {
+    // 인증서를 믿지 않는 기기에서는 여기서 막힌다. 홈 화면에 추가하기 전에 알 수 있게 다른 것보다 먼저 해 본다
     registration = await navigator.serviceWorker.register('/sw.js');
-    return registration;
   } catch {
-    return null; // 보안 연결이 아니거나 인증서를 믿을 수 없는 주소
+    return homeServer ? 'needs-cert' : missing;
   }
+  if ('PushManager' in window && 'Notification' in window) return registration;
+  registration = null;
+  return missing;
 }
 
 /** 접속할 때마다: 지금 상태를 알아내고, 이미 켜 둔 기기면 구독을 서버에 다시 알린다 */
 export async function syncPush() {
   const reg = await register();
-  if (!reg) return setState(isIos && !standalone ? 'needs-install' : 'unsupported');
+  if (typeof reg === 'string') return setState(reg);
   if (Notification.permission === 'denied') return setState('denied');
 
   const sub = await reg.pushManager.getSubscription();
@@ -68,9 +77,10 @@ export async function syncPush() {
 /** 사용자가 누른 순간에 불러야 한다 (브라우저가 그때만 권한을 물어 준다) */
 export async function enablePush(): Promise<boolean> {
   const reg = await register();
-  if (!reg) {
+  if (typeof reg === 'string') {
+    setState(reg);
     toast(
-      isIos && !standalone
+      reg === 'needs-cert' ? '먼저 이 기기에 곁의 인증서를 설치해 주세요' : reg === 'needs-install'
         ? '아이폰에서는 공유 → "홈 화면에 추가"로 설치한 뒤에 알림을 켤 수 있어요'
         : '이 브라우저에서는 알림을 쓸 수 없어요',
       'error',
@@ -127,13 +137,15 @@ function openFromUrl(url: string) {
   const params = new URL(url, location.origin).searchParams;
   pendingRoom = params.get('room');
   pendingFriends = params.get('tab') === 'friends';
+  pendingDevices = params.get('open') === 'devices';
   if (useStore.getState().ready) openPending();
 }
 
 const startParams = new URLSearchParams(location.search);
 let pendingRoom: string | null = startParams.get('room');
 let pendingFriends = startParams.get('tab') === 'friends';
-if (pendingRoom || pendingFriends) history.replaceState(null, '', location.pathname);
+let pendingDevices = startParams.get('open') === 'devices';
+if (pendingRoom || pendingFriends || pendingDevices) history.replaceState(null, '', location.pathname);
 
 /** 처음 상태를 받은 뒤 부른다: 알림이 가리킨 대화방이나 친구 화면으로 간다 */
 export function openPending() {
@@ -142,6 +154,11 @@ export function openPending() {
   if (roomId && useStore.getState().rooms[roomId]) enterRoom(roomId);
   if (pendingFriends) setTab('friends');
   pendingFriends = false;
+  if (pendingDevices) {
+    setTab('me');
+    openSheet('devices');
+  }
+  pendingDevices = false;
 }
 
 navigator.serviceWorker?.addEventListener('message', (e) => {

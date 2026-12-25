@@ -26,9 +26,9 @@ async function post(path: string, body: unknown): Promise<{ ok: boolean; data: a
   }
 }
 
-function signIn(token: string) {
-  st.setToken(token);
-  connectSocket(token);
+function signIn() {
+  st.setSignedIn(true);
+  connectSocket();
 }
 
 export type CodeSent = { expiresInSec: number; resendInSec: number; devCode?: string };
@@ -37,28 +37,29 @@ export async function requestCode(phone: string): Promise<CodeSent | { error: st
   return (await post('/api/auth/request', { phone })).data;
 }
 
-/** 이미 가입한 번호면 바로 들어가고('in'), 처음이면 닉네임을 정할 표를 받는다 */
-export async function verifyCode(phone: string, code: string): Promise<{ state: 'in' } | { ticket: string } | { error: string }> {
-  const { ok, data } = await post('/api/auth/verify', { phone, code });
+export type Entered = { state: 'in' } | { ticket: string } | { pinTicket: string; resetAt: number | null } | { error: string };
+
+/** 서버의 답이 "들어왔다"면 연결까지 하고, 더 물어볼 것이 남았으면 그대로 돌려준다 */
+async function enter(path: string, body: object): Promise<Entered> {
+  const { ok, data } = await post(path, body);
   if (!ok && data.suspended) useStore.setState({ suspended: data.suspended });
-  if (!ok) return data;
-  if (data.token) {
-    signIn(data.token);
-    return { state: 'in' };
-  }
-  return { ticket: data.ticket };
+  if (!ok || !data.me) return data;
+  signIn();
+  return { state: 'in' };
 }
+
+/** 이미 가입한 번호면 바로 들어가거나('in') 2단계 비밀번호를 넣을 표를, 처음이면 닉네임을 정할 표를 받는다 */
+export const verifyCode = (phone: string, code: string) => enter('/api/auth/verify', { phone, code });
+export const enterPin = (ticket: string, pin: string) => enter('/api/auth/pin', { ticket, pin });
+
+/** 비밀번호를 잊었다. 언제 풀리는지 돌려준다 */
+export const askPinReset = async (ticket: string): Promise<{ resetAt: number } | { error: string }> => (await post('/api/auth/pin-reset', { ticket })).data;
 
 export const AGREE_ALL = { terms: true, privacy: true, location: true, age14: true };
 
-/** 가입을 마친다. 실패하면 이유를 돌려준다 (code 가 underage 면 만 14세 미만) */
-export async function signUp(ticket: string, nickname: string, birthDate: string): Promise<{ error: string; code?: string } | null> {
-  const { ok, data } = await post('/api/auth/signup', { ticket, nickname, birthDate, agree: AGREE_ALL });
-  if (!ok && data.suspended) useStore.setState({ suspended: data.suspended });
-  if (!ok) return { error: data.error, code: data.code };
-  signIn(data.token);
-  return null;
-}
+/** 가입을 마친다. 실패하면 error 에 이유가 있다 (code 가 underage 면 만 14세 미만) */
+export const signUp = (ticket: string, nickname: string, birthDate: string) =>
+  enter('/api/auth/signup', { ticket, nickname, birthDate, agree: AGREE_ALL }) as Promise<Entered & { code?: string }>;
 
 /** 약관이 바뀌었거나 동의 기록이 없는 기존 회원의 동의 */
 export async function agreeConsent(birthDate: string | null): Promise<{ error: string; code?: string } | null> {
@@ -73,12 +74,10 @@ export async function agreeConsent(birthDate: string | null): Promise<{ error: s
 }
 
 export async function logout() {
-  const endpoint = await releaseDevice();
-  try {
-    await ask('auth:logout', { endpoint });
-  } catch {
-    /* 연결이 끊겨 있어도 이 기기에서는 나간다 */
-  }
+  // 로그인 쿠키는 서버만 지울 수 있다. 지우지 못했는데 나간 것처럼 보이면 안 된다
+  const { ok } = await post('/api/auth/logout', {});
+  if (!ok) return toast('서버에 연결하지 못해 로그아웃하지 못했어요. 잠시 뒤 다시 해 주세요', 'error');
+  await releaseDevice();
   disconnectSocket();
   stopGeo();
   clearOutbox();

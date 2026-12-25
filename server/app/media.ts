@@ -1,6 +1,7 @@
 // 기기가 보낸 사진과 음성을 확인하고 저장한다. 어디에 저장하는지는 storage.ts 가 정한다.
 import crypto from 'node:crypto';
 import * as storage from '../storage';
+import { stripPhoto } from './strip';
 import { AppError } from './validate';
 import { PHOTO_MAX_BYTES, VOICE_MAX_BYTES } from '../../shared/types';
 
@@ -20,8 +21,9 @@ function decodeImage(dataUrl: unknown, maxBytes: number): { buf: Buffer; ext: st
     (sub === 'jpeg' && buf[0] === 0xff && buf[1] === 0xd8) ||
     (sub === 'png' && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) ||
     (sub === 'webp' && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP');
-  if (!ok) throw new AppError('사진 형식을 확인해 주세요');
-  return { buf, ext: sub === 'jpeg' ? 'jpg' : sub };
+  const clean = ok ? stripPhoto(buf, sub as 'jpeg' | 'png' | 'webp') : null;
+  if (!clean) throw new AppError('사진 형식을 확인해 주세요');
+  return { buf: clean, ext: sub === 'jpeg' ? 'jpg' : sub };
 }
 
 /** 짐작할 수 없는 이름. 대화 사진과 음성은 여기에 더해 볼 수 있는 사람인지도 가린다 (http.ts) */

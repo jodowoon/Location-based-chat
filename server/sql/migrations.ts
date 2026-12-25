@@ -2,7 +2,8 @@
 // 서버를 켤 때 주 프로세스가 아직 적용하지 않은 것만 차례로 적용하고, 무엇을 언제 적용했는지 schema_migrations 에 남긴다.
 //
 // SQL 은 SQLite 문법으로 쓴다. PostgreSQL 에는 자료형만 바꿔서(toPostgres) 적용하고, 그것으로 안 되는 것만 postgres 에 따로 적는다.
-import type { Driver } from './driver';
+import * as keys from '../keys';
+import type { Conn, Driver } from './driver';
 
 export interface Migration {
   id: number;
@@ -11,6 +12,8 @@ export interface Migration {
   postgres?: string;
   /** SQLite 에서 표를 새로 만들어 바꿔치기할 때: 그동안 표 사이의 연결 검사를 끈다(끝나고 검사한다) */
   rebuild?: boolean;
+  /** SQL 만으로 안 되는 일. 같은 묶음 안에서 SQL 다음에 한다 */
+  after?: (c: Conn) => Promise<void>;
 }
 
 export const toPostgres = (sql: string) =>
@@ -368,7 +371,57 @@ CREATE TABLE client_errors (
 CREATE INDEX client_errors_last ON client_errors(last_at);
 `,
   },
+  {
+    id: 5,
+    name: '대화·생년월일·신고 잠그기, 2단계 비밀번호, 운영자 기록',
+    sql: `
+-- 본문을 잠그므로 주소로 찾을 수 없다. 사진·음성 주소를 섞은 값을 따로 둔다
+ALTER TABLE messages ADD COLUMN file_key TEXT;
+DROP INDEX messages_file;
+CREATE INDEX messages_file ON messages(file_key) WHERE file_key IS NOT NULL;
+
+ALTER TABLE users ADD COLUMN pin_hash TEXT;
+ALTER TABLE users ADD COLUMN pin_tries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN pin_locked_until INTEGER NOT NULL DEFAULT 0;
+-- 비밀번호를 잊어 초기화를 부탁했다면 풀리는 시각
+ALTER TABLE users ADD COLUMN pin_reset_at INTEGER;
+-- 언제 정했는지, 정한 기기는 언제 로그인한 것인지 (먼저 쓰던 기기가 물릴 수 있게)
+ALTER TABLE users ADD COLUMN pin_set_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN pin_by_at INTEGER NOT NULL DEFAULT 0;
+-- 이 기기에서 2단계 비밀번호를 마지막으로 확인한 시각 (운영자 화면에 쓴다)
+ALTER TABLE sessions ADD COLUMN pin_at INTEGER NOT NULL DEFAULT 0;
+-- 가입한 사람이 2단계 비밀번호를 넣는 동안 쓰는 표에는 누구인지 적힌다
+ALTER TABLE auth_tickets ADD COLUMN user_id TEXT;
+
+-- 운영자가 무엇을 열어 보고 처리했는지
+CREATE TABLE admin_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  admin_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  at INTEGER NOT NULL
+);
+CREATE INDEX admin_logs_at ON admin_logs(at);
+`,
+    after: lockExisting,
+  },
 ];
+
+/** 이미 적혀 있던 대화와 개인정보를 잠근다. 여기서 쓰는 자리 이름(aad)은 db.ts 와 같아야 한다 */
+async function lockExisting(c: Conn): Promise<void> {
+  for (const r of await c.all<{ id: number; room_id: string; sender_id: string; kind: string; body: string }>('SELECT id, room_id, sender_id, kind, body FROM messages')) {
+    const file = r.kind === 'image' || r.kind === 'voice' ? keys.hmac('file', r.body) : null;
+    const body = r.kind === 'deleted' ? '' : keys.seal(r.body, `message:${r.room_id}:${r.sender_id}`);
+    await c.run('UPDATE messages SET body = $1, file_key = $2 WHERE id = $3', body, file, r.id);
+  }
+  for (const r of await c.all<{ id: string; birth_date: string }>('SELECT id, birth_date FROM users WHERE birth_date IS NOT NULL')) {
+    await c.run('UPDATE users SET birth_date = $1 WHERE id = $2', keys.seal(r.birth_date, `birth:${r.id}`), r.id);
+  }
+  for (const r of await c.all<{ id: string; detail: string; evidence: string; note: string | null }>('SELECT id, detail, evidence, note FROM reports')) {
+    const s = (v: string) => keys.seal(v, `report:${r.id}`);
+    await c.run('UPDATE reports SET detail = $1, evidence = $2, note = $3 WHERE id = $4', s(r.detail), s(r.evidence), r.note === null ? null : s(r.note), r.id);
+  }
+}
 
 export interface Applied {
   id: number;
@@ -414,15 +467,19 @@ export async function migrate(db: Driver, log: (text: string) => void = () => un
         await c.get('SELECT pg_advisory_xact_lock(7310221)');
         if (await c.get('SELECT 1 FROM schema_migrations WHERE id = $1', m.id)) return;
         for (const stmt of split(fill(m.postgres ?? toPostgres(m.sql), 'postgres'))) await c.run(stmt);
+        await m.after?.(c);
         await c.run(mark);
       });
     } else {
       if (m.rebuild) await db.exec('PRAGMA foreign_keys = OFF');
       try {
         await db.exec(`BEGIN IMMEDIATE;\n${fill(m.sql, 'sqlite')}\n${mark}`);
+        await m.after?.(db);
         const bad = m.rebuild ? await db.all('PRAGMA foreign_key_check') : [];
         if (bad.length) throw new Error(`구조를 바꾼 뒤 이어지지 않는 줄이 ${bad.length}개 있습니다`);
         await db.exec('COMMIT');
+        // 지우거나 잠그기 전의 글이 파일의 빈자리에 남지 않게 파일을 새로 쓴다
+        if (m.after) await db.exec('PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
       } catch (e) {
         await db.exec('ROLLBACK').catch(() => undefined);
         throw new Error(`DB 구조 변경 ${m.id}번(${m.name})을 적용하지 못했습니다: ${(e as Error).message}`);

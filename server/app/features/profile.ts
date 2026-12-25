@@ -3,7 +3,10 @@ import * as db from '../../db';
 import * as presence from '../../presence';
 import * as storage from '../../storage';
 import type { PublicUser, Visibility } from '../../../shared/types';
-import { emitTo, handle, io, localSockets, notifyPeers, requireUser, sessionRoom, userRoom, type S } from '../io';
+import * as auth from '../../auth';
+import * as push from '../../push';
+import { emitTo, handle, io, kickSessions, limit, localSockets, notifyPeers, requireUser, tooFast, userRoom, type S } from '../io';
+import { warn } from '../security';
 import { setVisibility } from '../map';
 import { saveAvatar } from '../media';
 import { AppError, cleanBio, cleanNickname, cleanNotify, cleanStatus, cleanTags } from '../validate';
@@ -11,20 +14,24 @@ import { closeCallsOf } from './calls';
 import { announce } from './groups';
 
 const STATUS_KEEP_MS = 24 * 60 * 60_000;
+/** 로그인한 지 이만큼 지나야 먼저 쓰던 기기를 내보낼 수 있다 */
+const NEW_DEVICE_MS = 24 * 60 * 60_000;
+/** 처음 정한 비밀번호를 먼저 쓰던 기기에서 물릴 수 있는 기간 */
+const PIN_UNDO_MS = 7 * 86_400_000;
 
-/** 로그인을 지운 기기를 곧바로 내보낸다 */
-function kickSessions(ids: string[]) {
-  if (!ids.length) return;
-  const rooms = ids.map(sessionRoom);
-  io.in(rooms).emit('session:ended', {});
-  setTimeout(() => io.in(rooms).disconnectSockets(true), 100);
+function dropPins(uid: string, keep: string) {
+  for (const s of localSockets(uid)) if (s.data.sessionId !== keep) s.data.pinAt = 0;
 }
+io.on('pin:stale', dropPins);
 
 export function bind(socket: S) {
   const uid = socket.data.uid;
 
   handle(socket, 'user:get', async (d) => {
     const user = await requireUser(d.id);
+    // 차단한 사이와, 위치를 나에게 공개하지 않은 낯선 사람이 언제 접속했는지는 알려 주지 않는다
+    if (await db.isBlockedEither(uid, user.id)) throw new AppError('사용자를 찾을 수 없어요');
+    if (!(await db.mayKnowOnline(uid, user.id))) return { user, online: false, lastSeenAt: null };
     const e = presence.get(user.id);
     return { user, online: await db.online.has(user.id), lastSeenAt: e && !e.on ? e.at : null };
   });
@@ -68,20 +75,22 @@ export function bind(socket: S) {
 
   // ── 알림과 로그인한 기기
 
+  let shown: boolean | undefined;
   socket.on('app:visible', (d: { visible?: unknown }) => {
     const visible = d?.visible !== false;
+    // 바뀐 것만 적는다. 쏟아 내어 DB 쓰기를 밀리게 하지 못하게
+    if (visible === shown || tooFast(uid, 'visible', 60, 60_000)) return;
+    shown = visible;
     db.later((c) => db.online.setVisible(c, socket.id, visible));
   });
 
   handle(socket, 'push:subscribe', async (d) => {
-    const endpoint = typeof d.endpoint === 'string' ? d.endpoint : '';
     const p256dh = typeof d.keys?.p256dh === 'string' ? d.keys.p256dh : '';
     const authKey = typeof d.keys?.auth === 'string' ? d.keys.auth : '';
-    const okUrl = /^https:\/\/[^\s]{10,1000}$/.test(endpoint);
-    if (!okUrl || p256dh.length < 40 || p256dh.length > 200 || authKey.length < 10 || authKey.length > 100) {
+    if (!push.isPushService(d.endpoint) || p256dh.length < 40 || p256dh.length > 200 || authKey.length < 10 || authKey.length > 100) {
       throw new AppError('알림을 켜지 못했어요');
     }
-    await db.savePushSub(uid, socket.data.sessionId, { endpoint, p256dh, auth: authKey });
+    await db.savePushSub(uid, socket.data.sessionId, { endpoint: d.endpoint, p256dh, auth: authKey });
   });
 
   handle(socket, 'push:unsubscribe', async (d) => {
@@ -92,17 +101,84 @@ export function bind(socket: S) {
 
   handle(socket, 'device:remove', async (d) => {
     // others: 지금 쓰는 기기만 남기고 모두 로그아웃
-    const all = d.others === true ? (await db.sessions.list(uid, socket.data.sessionId)).filter((x) => !x.current).map((x) => x.id) : [];
-    const ids = d.others === true ? all : typeof d.id === 'string' && d.id !== socket.data.sessionId ? [d.id] : [];
+    const list = (await db.sessions.list(uid, socket.data.sessionId)).filter((x) => !x.current && (d.others === true || x.id === d.id));
+    const ids = list.map((x) => x.id);
+    // 문자를 가로채 방금 들어온 사람이 주인의 기기부터 쫓아내지 못하게 한다
+    const { since } = socket.data;
+    if (Date.now() - since < NEW_DEVICE_MS && list.some((x) => x.createdAt < since)) {
+      const pin = await db.pins.get(uid);
+      if (!pin || Date.now() - pin.setAt < NEW_DEVICE_MS) {
+        throw new AppError('새로 로그인한 기기에서는 하루가 지나야 먼저 쓰던 기기를 로그아웃시킬 수 있어요', 'new_device');
+      }
+    }
     kickSessions(await db.sessions.remove(uid, ids));
     return { devices: await db.sessions.list(uid, socket.data.sessionId) };
   });
 
-  handle(socket, 'auth:logout', async (d) => {
-    // 이 기기의 로그인과 알림만 지운다. 다른 기기는 그대로다.
-    await db.sessions.remove(uid, [socket.data.sessionId]);
-    if (typeof d.endpoint === 'string') await db.deletePushSub(d.endpoint, uid);
-    setTimeout(() => socket.disconnect(true), 50);
+  // ── 2단계 비밀번호
+
+  const pinned = async () => {
+    socket.data.pinAt = Date.now();
+    await db.sessions.setPinned(socket.data.sessionId);
+  };
+  /** 비밀번호가 바뀌었으니 다른 기기에서 예전에 확인한 것은 무효다 */
+  const unpinOthers = async () => {
+    await db.sessions.unpinOthers(uid, socket.data.sessionId);
+    dropPins(uid, socket.data.sessionId);
+    io.serverSideEmit('pin:stale', uid, socket.data.sessionId);
+  };
+  const tellMe = async () => {
+    const me = await db.getMe(uid);
+    io.to(userRoom(uid)).emit('me:update', { me });
+    return { me };
+  };
+
+  /** 이미 정해 둔 것이 있으면 그것을 맞혀야 바꾸거나 없앨 수 있다 */
+  handle(socket, 'pin:set', async (d) => {
+    limit(socket, 'pin', 20, 3_600_000, '잠시 뒤에 다시 해 주세요');
+    if (await db.pins.get(uid)) {
+      await auth.checkPin(uid, d.current);
+      await auth.changePin(uid, d.pin);
+      warn(uid, '2단계 비밀번호를 바꿨어요.', socket);
+    } else {
+      // 문자를 가로챈 사람이 운영자의 비밀번호를 먼저 정해 버리지 못하게, 서버를 다루는 사람만 아는 번호를 함께 묻는다
+      if ((await db.getMe(uid))?.isAdmin && !auth.adminCodeOk(d.setup)) {
+        throw new AppError('운영자 설정 번호가 맞지 않아요. 서버에서 npm run admin -- code 로 볼 수 있어요', 'setup_code');
+      }
+      await auth.createPin(uid, d.pin, socket.data.since);
+      warn(uid, "2단계 비밀번호를 정했어요. 본인이 아니면 '2단계 비밀번호'에서 바로 없애 주세요.", socket);
+    }
+    await unpinOthers();
+    await pinned();
+    return tellMe();
+  });
+
+  /** 내가 정한 적이 없는데 비밀번호가 생겼다: 정한 기기보다 먼저 로그인해 쓰던 기기는 며칠 동안 그것을 물릴 수 있다 */
+  handle(socket, 'pin:undo', async () => {
+    const pin = await db.pins.get(uid);
+    if (!pin) return tellMe();
+    if (socket.data.since >= pin.byAt || Date.now() - pin.setAt > PIN_UNDO_MS) {
+      throw new AppError('비밀번호를 정한 기기보다 먼저 로그인한 기기에서, 정한 지 7일 안에만 물릴 수 있어요');
+    }
+    await db.pins.set(uid, null);
+    const newer = (await db.sessions.list(uid, socket.data.sessionId)).filter((x) => x.createdAt >= pin.byAt).map((x) => x.id);
+    kickSessions(await db.sessions.remove(uid, newer));
+    await unpinOthers();
+    return tellMe();
+  });
+
+  handle(socket, 'pin:remove', async (d) => {
+    await auth.checkPin(uid, d.current);
+    await db.pins.set(uid, null);
+    await unpinOthers();
+    warn(uid, '2단계 비밀번호를 없앴어요. 본인이 아니면 바로 다시 정해 주세요.', socket);
+    return tellMe();
+  });
+
+  /** 운영자 화면에 들어가기 전에 한 번 더 확인한다 */
+  handle(socket, 'pin:check', async (d) => {
+    await auth.checkPin(uid, d.pin);
+    await pinned();
   });
 
   handle(socket, 'account:delete', async () => {

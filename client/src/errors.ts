@@ -7,7 +7,7 @@ const MAX = 10;
 
 function where(): string {
   const s = useStore.getState();
-  if (!s.token) return '가입·로그인';
+  if (!s.signedIn) return '가입·로그인';
   if (s.call) return '통화';
   if (s.adminOpen) return '운영자';
   if (s.openRoomId) return '대화방';

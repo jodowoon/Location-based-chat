@@ -36,7 +36,7 @@ async function main() {
   }
   const dated = fs.readdirSync(out).filter((n) => /^\d{4}-/.test(n))[0];
   console.log(`풀었습니다: ${path.join(out, dated ?? '')}`);
-  console.log('쓰려면 서버를 멈추고, 이 폴더의 app.db·secret.key·vapid.json 을 data/ 로, uploads/ 의 사진을 data/uploads/ 로 옮긴 뒤 다시 켜세요.');
+  console.log('쓰려면 서버를 멈추고, 그 폴더의 app.db 와 keys/ 의 secret.key·vapid.json 을 data/ 로, uploads/ 의 사진을 data/uploads/ 로 옮긴 뒤 다시 켜세요.');
   console.log('(db.jsonl.gz 가 들어 있으면 PostgreSQL 백업입니다: npm run move -- 그파일)');
 }
 

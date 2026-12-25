@@ -4,8 +4,8 @@ import * as db from '../db';
 import * as presence from '../presence';
 import { INTERESTS, NEARBY_RADIUS_M, USERS_MIN_ZOOM } from '../../shared/types';
 import type { Cluster, MapDelta, MapView, NearbyPerson, Visibility } from '../../shared/types';
-import { friendsOf, handle, hasLocalSocket, hiddenOf, io, limit, localSockets, userRoom, visibilityOf, type S } from './io';
-import { requirePoint, toPoint } from './validate';
+import { friendsOf, handle, hasLocalSocket, hiddenOf, io, limit, localSockets, tooFast, userRoom, visibilityOf, type S } from './io';
+import { AppError, requirePoint, toPoint } from './validate';
 
 /** 두 지점 사이의 거리(m) */
 export function distanceM(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
@@ -110,6 +110,58 @@ export function pushMap(socket: S) {
   else pushUsers(socket, view);
 }
 
+/**
+ * 지도를 기계로 훑어 여러 지역 사람들의 위치를 통째로 모으는 것을 막는다. 땅을 약 10km 칸으로 나눠, 사람이 보이게 들여다본
+ * 새 칸의 수를 사람마다 센다. 보던 곳을 다시 보거나 그 안에서 밀고 당기는 것은 세지 않는다.
+ */
+const CELL = 0.1;
+const CELLS_SOON = 120;
+const SOON_MS = 10 * 60_000;
+const CELLS_DAY = 600;
+const DAY_MS = 24 * 60 * 60_000;
+const looked = new Map<string, Map<number, number>>();
+setInterval(() => {
+  const old = Date.now() - DAY_MS;
+  for (const [uid, cells] of looked) {
+    for (const [cell, at] of cells) if (at < old) cells.delete(cell);
+    if (!cells.size) looked.delete(uid);
+  }
+}, 10 * 60_000).unref();
+
+function noteCells(uid: string, cells: number[]) {
+  const mine = looked.get(uid) ?? looked.set(uid, new Map()).get(uid)!;
+  const now = Date.now();
+  for (const c of cells) mine.set(c, now);
+}
+// 연결을 여러 프로세스에 나눠 붙여도 한도가 늘지 않게 함께 센다
+io.on('cells', noteCells);
+
+/** 이 네모를 들여다봐도 되는가. 되면 새로 본 칸을 적는다 */
+function mayLook(uid: string, b: presence.Box): boolean {
+  const mine = looked.get(uid);
+  const fresh: number[] = [];
+  for (let y = Math.floor(b.s / CELL); y <= Math.floor(b.n / CELL); y++) {
+    for (let x = Math.floor(b.w / CELL); x <= Math.floor(b.e / CELL); x++) {
+      const cell = (y + 1000) * 10_000 + x + 2000;
+      if (!mine?.has(cell)) fresh.push(cell);
+    }
+  }
+  if (!fresh.length) return true;
+  const since = Date.now() - SOON_MS;
+  let soon = 0;
+  for (const at of mine?.values() ?? []) if (at > since) soon++;
+  if (soon + fresh.length > CELLS_SOON || (mine?.size ?? 0) + fresh.length > CELLS_DAY) return false;
+  noteCells(uid, fresh);
+  io.serverSideEmit('cells', uid, fresh);
+  return true;
+}
+const TOO_FAR = '여러 지역을 너무 빠르게 옮겨 다니고 있어요. 잠시 뒤에 다시 봐 주세요';
+
+/** 확대한 단계에서 화면이 담을 수 있는 넓이보다 넓게 달라고 하면 확대하지 않은 것으로 본다 (13단계에서 폭 2,900픽셀까지) */
+const MAX_SPAN = 0.5;
+/** 지도를 옮길 때 곧바로 다시 그려 주는 간격. 더 잦으면 모아서 한 번 */
+const LOOK_MS = 200;
+
 export function bind(socket: S) {
   const uid = socket.data.uid;
 
@@ -144,6 +196,8 @@ export function bind(socket: S) {
     else socket.data.queue = socket.data.queue.then(() => onLocation(d));
   });
 
+  let waiting: NodeJS.Timeout | null = null;
+  let drawn: MapView | null = null;
   socket.on('map:view', (d: Partial<MapView>) => {
     if (socket.data.gated) return;
     const v = [d?.s, d?.w, d?.n, d?.e, d?.zoom].map(Number);
@@ -153,19 +207,33 @@ export function bind(socket: S) {
     n = Math.min(90, n);
     if (w > e || e - w >= 360) [w, e] = [-180, 180];
     const tags = Array.isArray(d.tags) ? INTERESTS.filter((t) => d.tags!.includes(t)) : [];
-    socket.data.view = { s, w: Math.max(-180, w), n, e: Math.min(180, e), zoom: v[4], ...(tags.length ? { tags } : {}) };
+    const view: MapView = { s, w: Math.max(-180, w), n, e: Math.min(180, e), zoom: v[4], ...(tags.length ? { tags } : {}) };
+    if (view.n - view.s > MAX_SPAN || view.e - view.w > MAX_SPAN) view.zoom = Math.min(view.zoom, USERS_MIN_ZOOM - 1);
+    if (view.zoom >= USERS_MIN_ZOOM && !mayLook(uid, view)) {
+      if (!tooFast(uid, 'jump-notice', 1, 30_000)) socket.emit('notice', { text: TOO_FAR });
+      return;
+    }
+    socket.data.view = view;
     socket.data.viewDirty = true;
+    if (waiting) return;
     pushMap(socket); // 손가락을 뗀 순간 바로 보이게, 다음 박자를 기다리지 않는다
+    drawn = view;
+    waiting = setTimeout(() => {
+      waiting = null;
+      if (socket.connected && socket.data.view !== drawn) pushMap(socket);
+    }, LOOK_MS);
   });
 
   handle(socket, 'people:nearby', (d): { people: NearbyPerson[] } => {
     limit(socket, 'nearby', 20, 60_000, '너무 자주 새로 고치고 있어요. 잠시만요');
     const here = requirePoint(d);
     const tags = Array.isArray(d.tags) ? INTERESTS.filter((t) => d.tags.includes(t)) : [];
+    const box = boxAround(here, NEARBY_RADIUS_M);
+    if (!mayLook(uid, box)) throw new AppError(TOO_FAR);
     const canSee = sightOf(uid, tags);
     const friends = friendsOf.get(uid);
     const people: NearbyPerson[] = [];
-    presence.forEachIn(boxAround(here, NEARBY_RADIUS_M), (e) => {
+    presence.forEachIn(box, (e) => {
       if (!canSee(e)) return;
       const distance = Math.round(distanceM(here, e));
       if (distance <= NEARBY_RADIUS_M) people.push({ user: e.p, distance, online: e.on, friend: !!friends?.has(e.id) });

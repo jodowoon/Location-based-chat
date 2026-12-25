@@ -1,22 +1,31 @@
 // 주 프로세스: 작업 프로세스를 코어 수만큼 띄우고, 죽으면 다시 띄우고, 서로의 소식을 전해 주고, 백업과 장애 알림을 맡는다.
 import cluster, { type Worker } from 'node:cluster';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { startHub } from './bus';
-import { ALERT_WEBHOOK_URL, BACKUP_HOUR, DATABASE_URL, DATA_DIR, HTTPS_PORT, IS_PROD, NODE_NAME, NODE_SILENT_MS, PORT, REDIS_URL, SECRET_KEY, WORKERS } from './config';
+import { caForPhone, ensureCert, lanIps, localName } from './cert';
+import { ALERT_WEBHOOK_URL, BACKUP_HOUR, DATABASE_URL, DATA_DIR, HTTPS_PORT, IS_PROD, NODE_NAME, NODE_SILENT_MS, PORT, PUBLIC_HOSTS, REDIS_URL, SECRET_KEY, WORKERS } from './config';
 import * as db from './db';
 import { migrate, pending } from './sql/migrations';
-import './auth'; // 비밀 열쇠 파일을 작업 프로세스보다 먼저 만들어 둔다
-import './push'; // 푸시 열쇠도 마찬가지
+import './push'; // 비밀 열쇠와 푸시 열쇠를 작업 프로세스보다 먼저 만들어 둔다
 import { runBackup } from './backup';
 import type { SqliteDriver } from './sql/sqlite';
 import { sms, smsIsDev } from './sms';
+import { lockOldFiles } from './storage';
 
 const quiet = process.env.QUIET === '1';
 const log = (...a: unknown[]) => {
   if (!quiet) console.log(...a);
 };
+
+// ── 이 컴퓨터의 다른 계정이 자료를 읽지 못하게 한다 (새로 만드는 파일은 config.ts 의 umask 가 맡는다)
+
+try {
+  fs.chmodSync(DATA_DIR, 0o700);
+  for (const f of fs.readdirSync(DATA_DIR, { withFileTypes: true })) if (f.isFile()) fs.chmodSync(path.join(DATA_DIR, f.name), 0o600);
+} catch {
+  /* 남의 폴더를 빌려 쓰는 경우(컨테이너 볼륨 등)에는 바꿀 수 없다 */
+}
 
 // ── DB 구조를 최신으로 (작업 프로세스는 하지 않는다)
 
@@ -29,6 +38,19 @@ if (todo.length && db.db.dialect === 'sqlite' && todo[0].id > 1) {
   log(`구조를 바꾸기 전의 자료를 남겨 두었습니다: ${path.relative(process.cwd(), copy)} (${path.basename(dbFile)} 를 되돌릴 때 씁니다)`);
 }
 await migrate(db.db, log);
+const locked = await lockOldFiles();
+if (locked) log(`잠그지 않고 저장돼 있던 사진·음성 ${locked}개를 잠갔습니다.`);
+
+// 구조를 바꾸기 전에 남겨 둔 복사본에는 그때의 대화가 들어 있다. 대화는 24시간이면 사라진다는 약속을 여기서도 지킨다
+const COPY_KEEP_MS = 24 * 60 * 60_000;
+function dropOldCopies() {
+  for (const name of fs.readdirSync(DATA_DIR)) {
+    const file = path.join(DATA_DIR, name);
+    if (/^app\.before-v\d+\.db$/.test(name) && Date.now() - fs.statSync(file).mtimeMs > COPY_KEEP_MS) fs.rmSync(file, { force: true });
+  }
+}
+dropOldCopies();
+setInterval(dropOldCopies, 60 * 60_000).unref();
 await db.resetEphemeral();
 
 if (REDIS_URL && !DATABASE_URL) console.error('REDIS_URL 을 주었지만 DATABASE_URL 이 없습니다. SQLite 파일은 서버끼리 함께 쓸 수 없습니다.');
@@ -51,38 +73,20 @@ function alert(text: string) {
   }).catch(() => undefined);
 }
 
-// ── 휴대폰 시험용 자체 서명 인증서 (작업 프로세스들이 읽어 쓴다)
+// ── 같은 와이파이의 휴대폰에서 쓸 인증서 (작업 프로세스들이 읽어 쓴다)
 
-const lanIps = Object.values(os.networkInterfaces())
-  .flat()
-  .filter((i) => i && i.family === 'IPv4' && !i.internal)
-  .map((i) => i!.address);
-
-async function ensureCert(): Promise<void> {
-  const file = path.join(DATA_DIR, 'dev-cert.json');
-  try {
-    if (JSON.parse(fs.readFileSync(file, 'utf8')).ips?.join() === lanIps.join()) return;
-  } catch {
-    /* 아직 없으면 새로 만든다 */
-  }
-  const { generate } = await import('selfsigned');
-  const pems = await generate([{ name: 'commonName', value: 'location-chat.local' }], {
-    algorithm: 'sha256',
-    extensions: [
-      {
-        name: 'subjectAltName',
-        altNames: [
-          { type: 2, value: 'localhost' },
-          { type: 7, ip: '127.0.0.1' },
-          ...lanIps.map((ip) => ({ type: 7 as const, ip })),
-        ],
-      },
-    ],
-  });
-  fs.writeFileSync(file, JSON.stringify({ key: pems.private, cert: pems.cert, ips: lanIps }), { mode: 0o600 });
+if (HTTPS_PORT) {
+  const certFailed = (e: unknown) => console.error('HTTPS 인증서를 만들지 못했습니다:', e);
+  await ensureCert().catch(certFailed);
+  // 와이파이가 바뀌어 이 컴퓨터의 주소가 달라지면 새 주소로 다시 발급한다. 휴대폰에는 다시 설치하지 않아도 된다
+  setInterval(() => {
+    ensureCert().then((renewed) => {
+      if (!renewed) return;
+      for (const w of Object.values(cluster.workers ?? {})) w?.send({ t: 'cert' }, () => undefined);
+      log(`주소가 바뀌어 인증서를 새로 발급했습니다: ${lanIps().map((ip) => `https://${ip}:${HTTPS_PORT}`).join(', ')}`);
+    }, certFailed);
+  }, 60_000).unref();
 }
-
-if (HTTPS_PORT) await ensureCert().catch((e) => console.error('HTTPS 인증서를 만들지 못했습니다:', e));
 
 // ── 작업 프로세스
 
@@ -103,9 +107,15 @@ function spawn(slot: number) {
     if (!announced && readyCount >= WORKERS) {
       announced = true;
       console.log(`http://localhost:${PORT}  (작업 프로세스 ${WORKERS}개, ${db.db.dialect === 'postgres' ? 'PostgreSQL' : 'SQLite'}${REDIS_URL ? ', Redis' : ''})`);
-      if (HTTPS_PORT) for (const ip of lanIps) log(`휴대폰에서: https://${ip}:${HTTPS_PORT}`);
+      const ca = HTTPS_PORT ? caForPhone() : null;
+      if (ca) {
+        for (const host of [...lanIps(), localName()]) log(`휴대폰에서: https://${host}:${HTTPS_PORT}`);
+        for (const ip of lanIps().slice(0, 1)) log(`휴대폰에서 알림까지 쓰려면 먼저 http://${ip}:${PORT}/install 을 열어 인증서를 설치하세요.`);
+        log(`설치할 인증서의 지문: ${ca.fingerprint}`);
+      }
       if (smsIsDev) log('문자 시험 모드: 인증번호를 실제로 보내지 않고 화면과 이 창에 보여 줍니다.');
       else if (!sms) console.error('문자 발송이 설정되지 않아 가입·로그인을 할 수 없습니다. SMS_PROVIDER 를 설정하세요.');
+      if (IS_PROD && !PUBLIC_HOSTS.length) console.error('PUBLIC_HOSTS 가 비어 있어 어떤 이름으로 부른 요청이든 받습니다. 서비스 주소를 적어 주세요.');
       if (IS_PROD && !process.env.ADMIN_PHONES) console.error('ADMIN_PHONES 가 비어 있어 운영자 화면에 들어갈 사람이 없습니다.');
     }
   });

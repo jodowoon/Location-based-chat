@@ -3598,3 +3598,65 @@ button:disabled {
 .quiet-times input::-webkit-calendar-picker-indicator {
   display: none;
 }
+
+/* ───────── 2단계 비밀번호 */
+
+.field input.pin-input {
+  font-size: 20px;
+  letter-spacing: 0.4em;
+}
+
+.field-error {
+  margin: 0 0 12px;
+  color: var(--rose);
+  font-size: 13.5px;
+}
+
+.admin-gate {
+  max-width: 420px;
+  margin: 6vh auto 0;
+}
+
+.admin-gate h3 {
+  font-size: 19px;
+}
+
+.admin-gate p:not(.field-error) {
+  margin: 6px 0 20px;
+  color: var(--ink-2);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.switch-row small a {
+  color: var(--v-600);
+  font-weight: 600;
+}
+
+.switch-row small .address {
+  display: inline;
+  font-size: inherit;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* 운영자 화면 위에서 연 창은 그 위로 올라온다 */
+.admin ~ .scrim {
+  z-index: 40;
+}
+
+.toast-actions {
+  display: flex;
+  gap: 18px;
+  margin-top: 8px;
+}
+
+.toast-actions button {
+  padding: 4px 0;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

@@ -1,7 +1,7 @@
 // 화면 검사 2: 나중에 더한 기능들. 위치 공개 범위, 답장·공감·삭제, 음성, 끊김과 다시 보내기, 통화 재연결, 주변 목록, 동네 대화방, 기기 관리.
 import fs from 'node:fs';
 import path from 'node:path';
-import { SHOTS, build, cleanup, enterCode, join, launch, openPhone, reporter, startServer } from './common.mjs';
+import { PIN, SHOTS, build, cleanup, enterCode, join, launch, openAdmin, openPhone, reporter, startServer, tokenOf } from './common.mjs';
 
 fs.mkdirSync(SHOTS, { recursive: true });
 build();
@@ -182,7 +182,8 @@ try {
 
   // ── 지난 대화, 알림 끄기
   await a.waitForSelector('.tabbar', { timeout: 15000 });
-  const many = await a.evaluate(async () => localStorage.getItem('locchat.token'));
+  const many = await tokenOf(a);
+  ok('로그인 열쇠는 화면의 코드가 읽을 수 없다', /^[0-9a-f]{64}$/.test(many) && !(await a.evaluate(() => document.cookie + JSON.stringify(localStorage))).includes(many));
   const { io } = await import('socket.io-client');
   const bot = io(server.base, { auth: { token: many }, transports: ['websocket'] });
   const init = await new Promise((r) => bot.once('init', r));
@@ -296,7 +297,7 @@ try {
   const a2 = await phone('A2', 37.5665, 126.978);
   await enterCode(a2, '010-6666-0001');
   await a2.waitForSelector('.tabbar', { timeout: 15000 });
-  await a.locator('.devices-entry').tap();
+  await a.locator('.devices-entry', { hasText: '로그인한 기기' }).tap();
   await a.waitForSelector('.devices .chip');
   await a.waitForTimeout(300);
   await shot(a, '45-로그인기기.png');
@@ -310,13 +311,36 @@ try {
   const c = await phone('C', 37.6, 127.1);
   await join(c, '010-6666-0009', '운영자');
   await tab(c, 3);
-  await c.locator('.admin-entry').tap();
+  await openAdmin(c, server);
   await c.locator('.admin-tabs button').nth(5).tap();
   ok('사용자 화면에서 난 오류를 운영자가 볼 수 있다', await seen(c.locator('.error-list li', { hasText: '시험으로 낸 오류' })));
   await c.waitForTimeout(300);
   await shot(c, '46-운영자-오류.png');
   await c.locator('.error-list li', { hasText: '시험으로 낸 오류' }).locator('.chip').tap();
   ok('확인한 오류를 지울 수 있다', await gone(c, '.error-list li:has-text("시험으로 낸 오류")'));
+
+  // ── 2단계 비밀번호: 새 기기에서 같은 번호로 들어오려 한다
+  const d = await phone('D', 37.6, 127.1);
+  await enterCode(d, '010-6666-0009');
+  await d.waitForSelector('#pin');
+  await d.waitForTimeout(300);
+  await shot(d, '47-2단계-비밀번호.png');
+  ok('문자 인증을 마쳐도 2단계 비밀번호를 물어본다', (await d.locator('.tabbar').count()) === 0);
+  await d.fill('#pin', '100200');
+  ok('틀리면 몇 번 남았는지 알려 준다', await seen(d.locator('.form-error', { hasText: '4번 더' })));
+  await d.fill('#pin', PIN);
+  await d.waitForSelector('.map .me-dot', { timeout: 15000 });
+  ok('맞으면 들어온다', true);
+  ok('쓰던 기기에 보안 알림이 뜬다', await seen(c.locator('.toast', { hasText: '새 기기' })));
+  await shot(c, '48-보안-알림.png');
+  await c.locator('.toast-actions button').first().tap();
+  ok('보안 알림에서 로그인한 기기를 바로 볼 수 있다', await seen(c.locator('.devices .row').nth(1)) && (await c.locator('.admin').count()) === 0);
+  await c.waitForTimeout(300);
+  await c.locator('.scrim').dispatchEvent('click');
+  await c.locator('.devices-entry').first().scrollIntoViewIfNeeded();
+  await c.locator('.devices-entry').first().tap();
+  await c.waitForTimeout(400);
+  await shot(c, '49-비밀번호-바꾸기.png');
 } catch (e) {
   ok('시나리오 실행', false, String(e?.stack ?? e).slice(0, 700));
   for (const [i, ctx] of browser.contexts().entries()) await shot(ctx.pages()[0], `실패-${i}.png`).catch(() => {});

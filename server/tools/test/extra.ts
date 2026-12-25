@@ -1,6 +1,6 @@
 // 나중에 더한 기능: 위치 공개 범위, 다시 보내기, 지우기·답장·공감, 음성, 지난 대화, 알림 설정, 기기 관리, 통화 이어받기, 동네 대화방, 관심사·상태, 오류 수집.
 import type { MapDelta } from '../../../shared/types';
-import { ADMIN_PHONE, JPEG, NODES, VOICE, befriend, check, connect, file, join, newPhone, openPushService, post, register, sleep, talk, tryConnect, until, type Client, type Stage } from './harness';
+import { JPEG, NODES, VOICE, befriend, check, connect, file, join, joinAdmin, newPhone, openPushService, post, register, sleep, talk, tryConnect, until, type Client, type Stage } from './harness';
 
 const HERE = { lat: 37.5665, lng: 126.978 };
 const VIEW = { s: 37.55, w: 126.96, n: 37.58, e: 127.0, zoom: 15 };
@@ -250,7 +250,9 @@ export async function extra({ peek, servers }: Stage) {
   const sees = async (c: Client, text: string) => c.seen('msg:new').some((d) => d.message.body === text) || (await c.ask('room:history', { roomId: gid })).messages.some((m: any) => m.body === text);
   check('차단한 사이는 동네 대화방에서도 서로의 말이 보이지 않는다', !(await sees(a, '차단당한 사람의 말')) && !(await sees(s, '차단한 사람의 말')) && (await sees(p, '차단당한 사람의 말')) && (await sees(p, '차단한 사람의 말')));
   const rep = await p2.ask('report', { userId: s.id, reason: 'spam', roomId: gid });
-  const evidence = JSON.parse((await peek.get('SELECT evidence FROM reports WHERE target_id = $1', s.id)).evidence);
+  const adm = await joinAdmin();
+  const repId = (await peek.get('SELECT id FROM reports WHERE target_id = $1', s.id)).id;
+  const evidence = (await adm.ask('admin:report', { id: repId })).report.evidence;
   check('동네 대화방에서 신고하면 그 사람의 말만 붙는다', rep.ok && evidence.length >= 2 && evidence.every((m: any) => m.senderId === s.id), evidence);
   const names = async (c: Client) => ((await c.ask('room:history', { roomId: gid })).users ?? []).map((u: any) => u.id);
   check('지난 대화를 읽으면 말한 사람의 이름이 함께 오고, 차단한 사람은 빠진다', (await names(p2)).includes(s.id) && !(await names(a)).includes(s.id), await names(a));
@@ -268,8 +270,6 @@ export async function extra({ peek, servers }: Stage) {
   const oops = { message: "TypeError: Cannot read 'x' of undefined", stack: 'at Room (https://gyeot.example/assets/a.js?token=secret:1:2)\n01012345678', screen: 'chat' };
   await post('/api/client-error', oops);
   await post('/api/client-error', oops);
-  const admin = await register('운영자', ADMIN_PHONE);
-  const adm = await connect(admin.token, admin.me.id);
   const errs = (await adm.ask('admin:errors')).errors;
   check('같은 오류는 한 줄로 모인다', errs.length === 1 && errs[0].count === 2, errs);
   check('오류에 섞인 주소 뒷부분과 전화번호는 지워진다', !errs[0].stack.includes('secret') && !errs[0].stack.includes('01012345678'), errs[0].stack);

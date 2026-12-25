@@ -1,8 +1,11 @@
 // 실시간 연결의 바탕: 연결 만들기, 요청 처리 틀, 사람마다 들고 있는 것(차단·친구·공개 범위), 자주 쓰는 확인.
+import type { IncomingMessage } from 'node:http';
 import { Server, type Socket } from 'socket.io';
 import { createAdapter } from '../bus';
 import * as db from '../db';
 import type { MapView, PublicUser, Visibility } from '../../shared/types';
+import { clientIp, counter, hostOk, isLoopback, isPlainLan, originOk } from './guard';
+import { AuthError } from '../auth';
 import { AppError } from './validate';
 
 export interface SocketData {
@@ -26,13 +29,26 @@ export interface SocketData {
   locLogId: number;
   /** 위치 수집 기록을 열어 두었는가 (기록 번호는 묶음이 적힌 뒤에 생긴다) */
   locOn: boolean;
-  /** 최근에 한 일의 시각들 (너무 빠르게 되풀이하지 못하게) */
-  recent: Record<string, number[]>;
+  /** 이 기기에서 2단계 비밀번호를 확인한 시각 (운영자 화면에 쓴다) */
+  pinAt: number;
+  /** 이 기기가 로그인한 시각 */
+  since: number;
 }
 
 export type S = Socket<any, any, any, SocketData>;
 
+/** 1분 동안 한 주소에서 새로 잇는 수와, 로그인되지 않은 채 두드린 수 */
+const knocks = counter(60_000);
+const MAX_KNOCKS = 300;
+const MAX_REFUSED = 40;
+export const refused = (req: IncomingMessage) => void knocks.add(`no:${clientIp(req)}`);
+
 export const io = new Server<any, any, any, SocketData>({
+  allowRequest: (req, done) => {
+    const ip = clientIp(req);
+    const busy = !isLoopback(req) && (knocks.add(ip) > MAX_KNOCKS || knocks.of(`no:${ip}`) > MAX_REFUSED);
+    done(null, hostOk(req) && originOk(req) && !isPlainLan(req) && !busy);
+  },
   // 웹소켓만 쓴다: 요청마다 다른 프로세스로 가도 되므로 프로세스를 늘리기 쉽고, 연결당 부담도 가장 작다
   transports: ['websocket'],
   maxHttpBufferSize: 700_000,
@@ -59,6 +75,14 @@ export function* localSockets(uid: string): Generator<S> {
     const s = io.sockets.sockets.get(id) as S | undefined;
     if (s) yield s;
   }
+}
+
+/** 로그인을 지운 기기를 곧바로 내보낸다. tell: 화면에 "다른 기기에서 로그아웃시켰다"고 알린다 */
+export function kickSessions(ids: string[], tell = true): void {
+  if (!ids.length) return;
+  const rooms = ids.map(sessionRoom);
+  if (tell) io.in(rooms).emit('session:ended', {});
+  setTimeout(() => io.in(rooms).disconnectSockets(true), 100);
 }
 
 // ───────── 사람마다 들고 있는 것 (이 프로세스에 접속해 있는 동안만)
@@ -96,15 +120,15 @@ io.on('refresh', (ids: string[]) => {
   reloadLocal(ids).catch((e) => console.error('[refresh]', e));
 });
 
-/** 접속해 있는 친구·대화 상대에게 한 번에 알린다 */
-export async function notifyPeers(uid: string, event: string, payload: unknown): Promise<void> {
-  emitTo(await db.listOnlinePeerIds(uid), event, payload);
+/** 접속해 있는 친구·대화 상대에게 한 번에 알린다. 접속 여부는 알아도 되는 사이에게만 */
+export async function notifyPeers(uid: string, event: 'user:online' | 'user:update', payload: unknown): Promise<void> {
+  emitTo(await (event === 'user:online' ? db.listWatchers(uid) : db.listOnlinePeerIds(uid)), event, payload);
 }
 
 // ───────── 요청 처리
 
 /** 약관에 동의하기 전에도 할 수 있는 일 */
-const OPEN_EVENTS = new Set(['consent:agree', 'auth:logout', 'account:delete', 'push:unsubscribe']);
+const OPEN_EVENTS = new Set(['consent:agree', 'account:delete', 'push:unsubscribe']);
 const MAX_WAITING = 200;
 
 /** 이 연결의 일을 한 줄로 세운다 */
@@ -116,7 +140,7 @@ export function enqueue(socket: S, job: () => Promise<void>): void {
 export function handle(socket: S, event: string, fn: (data: any) => unknown): void {
   socket.on(event, (data: unknown, ack?: (res: unknown) => void) => {
     const reply = typeof ack === 'function' ? ack : () => undefined;
-    if (socket.data.waiting >= MAX_WAITING) {
+    if (socket.data.waiting >= MAX_WAITING || tooFast(socket.data.uid, 'any', 400, 10_000)) {
       reply({ ok: false, error: '요청이 너무 많아요. 잠시만요' });
       return;
     }
@@ -126,7 +150,7 @@ export function handle(socket: S, event: string, fn: (data: any) => unknown): vo
         const result = await fn(data ?? {});
         reply({ ok: true, ...((result as object) ?? {}) });
       } catch (e) {
-        const known = e instanceof AppError;
+        const known = e instanceof AppError || e instanceof AuthError;
         if (!known) console.error(`[${event}]`, e);
         reply({ ok: false, error: known ? e.message : '요청을 처리하지 못했어요', ...(known && e.code ? { code: e.code } : {}) });
       }
@@ -134,13 +158,26 @@ export function handle(socket: S, event: string, fn: (data: any) => unknown): vo
   });
 }
 
-/** 정해진 시간 안에 max 번을 넘으면 오류. 넘지 않았으면 이번 것을 센다 */
-export function limit(socket: S, key: string, max: number, windowMs: number, message: string): void {
+// 최근에 한 일의 시각들. 연결이 아니라 사람에게 매어 둔다 — 끊었다 다시 붙는 것으로 비켜 갈 수 없게
+const recent = new Map<string, { times: number[]; windowMs: number }>();
+setInterval(() => {
   const now = Date.now();
-  const list = (socket.data.recent[key] ?? []).filter((t) => now - t < windowMs);
-  socket.data.recent[key] = list;
-  if (list.length >= max) throw new AppError(message);
-  list.push(now);
+  for (const [key, r] of recent) if (now - (r.times.at(-1) ?? 0) > r.windowMs) recent.delete(key);
+}, 60_000).unref();
+
+/** 정해진 시간 안에 max 번을 넘었으면 true. 넘지 않았으면 이번 것을 센다 */
+export function tooFast(uid: string, key: string, max: number, windowMs: number): boolean {
+  const id = `${uid}:${key}`;
+  const now = Date.now();
+  const r = recent.get(id) ?? recent.set(id, { times: [], windowMs }).get(id)!;
+  while (r.times.length && now - r.times[0] >= windowMs) r.times.shift();
+  if (r.times.length >= max) return true;
+  r.times.push(now);
+  return false;
+}
+
+export function limit(socket: S, key: string, max: number, windowMs: number, message: string): void {
+  if (tooFast(socket.data.uid, key, max, windowMs)) throw new AppError(message);
 }
 
 export async function requireUser(id: unknown): Promise<PublicUser> {

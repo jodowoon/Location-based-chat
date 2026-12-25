@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { CallKind, Friend, IceServer, InitPayload, MapTiles, Me, Message, PublicUser, Room, RoomPatch, Suspended } from '../../shared/types';
 import type { LegalDocId } from './legalIndex';
 import { forgetAllMedia, forgetMedia } from './media';
+import type { PushState } from './push';
 
 export type Tab = 'map' | 'chats' | 'friends' | 'me';
 
@@ -30,6 +31,8 @@ export interface Toast {
   title?: string;
   user?: PublicUser;
   roomId?: string;
+  /** 누를 때까지 떠 있다 */
+  stay?: boolean;
 }
 
 export interface Dialog {
@@ -56,7 +59,7 @@ export interface Typing {
 }
 
 /** 아래에서 올라오는 창 가운데 지금 열린 것 */
-export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | null;
+export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | 'pin' | null;
 
 export type Theme = 'system' | 'light' | 'dark';
 
@@ -67,15 +70,17 @@ export interface Position {
 }
 
 interface State {
-  token: string | null;
+  /** 이 기기에서 로그인했다. 열쇠 자체는 화면 코드가 읽을 수 없는 쿠키에 있다 */
+  signedIn: boolean;
   me: Me | null;
   ready: boolean;
   connected: boolean;
   ttlMs: number;
   timeOffset: number;
   iceServers: IceServer[];
+  relayOnly: boolean;
   pushKey: string;
-  pushState: 'unsupported' | 'needs-install' | 'denied' | 'off' | 'on';
+  pushState: PushState;
   mapTiles: MapTiles | null;
   theme: Theme;
   /** 이용이 제한된 계정으로 들어오려 했다 */
@@ -118,7 +123,8 @@ interface State {
   clock: number;
 }
 
-const TOKEN_KEY = 'locchat.token';
+const SIGNED_KEY = 'locchat.in';
+localStorage.removeItem('locchat.token'); // 예전에는 열쇠를 여기에 두었다
 const THEME_KEY = 'locchat.theme';
 
 const savedTheme = (): Theme => {
@@ -145,13 +151,14 @@ export function setTheme(theme: Theme) {
 }
 
 export const useStore = create<State>()(() => ({
-  token: localStorage.getItem(TOKEN_KEY),
+  signedIn: localStorage.getItem(SIGNED_KEY) === '1',
   me: null,
   ready: false,
   connected: false,
   ttlMs: 24 * 60 * 60 * 1000,
   timeOffset: 0,
   iceServers: [],
+  relayOnly: false,
   pushKey: '',
   pushState: 'off',
   mapTiles: null,
@@ -191,14 +198,14 @@ const get = useStore.getState;
 /** 서버 시계 기준의 지금 */
 export const serverNow = () => Date.now() + get().timeOffset;
 
-export function setToken(token: string | null) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
-  set({ token });
+export function setSignedIn(signedIn: boolean) {
+  if (signedIn) localStorage.setItem(SIGNED_KEY, '1');
+  else localStorage.removeItem(SIGNED_KEY);
+  set({ signedIn });
 }
 
 export function resetSession() {
-  setToken(null);
+  setSignedIn(false);
   forgetAllMedia();
   set({
     me: null,
@@ -235,7 +242,7 @@ let toastSeq = 0;
 export function toast(text: string, kind: Toast['kind'] = 'info', extra: Partial<Toast> = {}) {
   const id = ++toastSeq;
   set((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, kind, ...extra }] }));
-  setTimeout(() => dismissToast(id), kind === 'message' ? 4500 : 3200);
+  if (!extra.stay) setTimeout(() => dismissToast(id), kind === 'message' ? 4500 : 3200);
 }
 
 export function dismissToast(id: number) {
@@ -277,6 +284,7 @@ export function applyInit(p: InitPayload) {
     ttlMs: p.ttlMs,
     timeOffset: p.serverTime - Date.now(),
     iceServers: p.iceServers,
+    relayOnly: p.relayOnly,
     pushKey: p.pushKey,
     mapTiles: p.mapTiles,
     suspended: null,

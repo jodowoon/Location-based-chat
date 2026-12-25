@@ -1,11 +1,12 @@
 // 연결 하나의 처음과 끝: 누구인지 확인하고, 첫 화면에 필요한 것을 주고, 끊기면 뒤처리를 한다.
 import crypto from 'node:crypto';
-import { MAP_TILES, MAX_SOCKETS_PER_USER, STUN_URLS, TTL_MS, TURN_CREDENTIAL, TURN_SECRET, TURN_URLS, TURN_USERNAME, WORKER_SLOT } from '../config';
+import { CALL_RELAY_ONLY, MAP_TILES, MAX_SOCKETS_PER_USER, STUN_URLS, TTL_MS, TURN_CREDENTIAL, TURN_SECRET, TURN_URLS, TURN_USERNAME, WORKER_SLOT } from '../config';
 import * as db from '../db';
 import * as presence from '../presence';
 import * as push from '../push';
 import type { IceServer, InitPayload } from '../../shared/types';
-import { dropCaches, enqueue, handle, hasLocalSocket, io, loadCaches, localSockets, notifyPeers, sessionRoom, userRoom, type S } from './io';
+import { dropCaches, enqueue, handle, hasLocalSocket, io, loadCaches, localSockets, notifyPeers, refused, sessionRoom, userRoom, type S } from './io';
+import { tokenOf } from './guard';
 import * as map from './map';
 import { deviceName, requireAgreement, requireBirthDate, sha256 } from './validate';
 import * as admin from './features/admin';
@@ -40,13 +41,14 @@ async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
     serverTime: Date.now(),
     ttlMs: TTL_MS,
     iceServers: [],
+    relayOnly: CALL_RELAY_ONLY,
     pushKey: push.publicKey,
     mapTiles: MAP_TILES,
     ringing: null,
   };
   if (gated) return base;
   const [roomList, friendList, requestsIn, requestsOut, blocked, online, ringing] = await Promise.all([
-    db.listRooms(uid), db.listFriends(uid), db.listRequestsIn(uid), db.listRequestsOut(uid), db.listBlocked(uid), db.listOnlinePeerIds(uid), db.calls.ringingFor(uid),
+    db.listRooms(uid), db.listFriends(uid), db.listRequestsIn(uid), db.listRequestsOut(uid), db.listBlocked(uid), db.listOnlineFor(uid), db.calls.ringingFor(uid),
   ]);
   const caller = ringing ? await db.getPublicUser(ringing.from_id) : null;
   return {
@@ -64,10 +66,14 @@ async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
 
 io.use(async (socket, next) => {
   try {
-    const token = socket.handshake.auth?.token;
-    const session = typeof token === 'string' && token ? await db.getSession(sha256(token)) : null;
-    if (!session) return next(new Error('unauthorized'));
-    const { me, sessionId, suspended } = session;
+    const given = socket.handshake.auth?.token; // 도구와 검사가 쓰는 길. 브라우저는 쿠키로 온다
+    const token = tokenOf(socket.request) ?? (typeof given === 'string' ? given : null);
+    const session = token ? await db.getSession(sha256(token)) : null;
+    if (!session) {
+      refused(socket.request);
+      return next(new Error('unauthorized'));
+    }
+    const { me, sessionId, suspended, pinAt, since } = session;
     if (suspended) {
       const err = new Error('suspended') as Error & { data?: unknown };
       err.data = { suspended };
@@ -89,7 +95,8 @@ io.use(async (socket, next) => {
       lastLocAt: 0,
       locLogId: 0,
       locOn: false,
-      recent: {},
+      pinAt,
+      since,
     });
     next();
   } catch (e) {

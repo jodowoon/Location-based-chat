@@ -8,6 +8,7 @@ import path from 'node:path';
 import { io, type Socket } from 'socket.io-client';
 import * as webpush from 'web-push';
 import type { InitPayload } from '../../../shared/types';
+import { ensureCert, serverPair } from '../../cert';
 import type { Driver } from '../../sql/driver';
 
 /** pg: PostgreSQL·Redis·S3 를 함께 쓰는 서버 두 대로 검사한다. 아니면 SQLite 를 쓰는 서버 한 대 */
@@ -98,6 +99,7 @@ export async function openStage(port: number, env: NodeJS.ProcessEnv): Promise<S
     ADMIN_PHONES: ADMIN_PHONE,
     METRICS_TOKEN: METRICS,
     BACKUP_HOUR: '-1',
+    PUSH_HOSTS: '127.0.0.1:3998,127.0.0.1:3989',
     QUIET: '1',
     NODE_TLS_REJECT_UNAUTHORIZED: '0', // 아래의 가짜 푸시 서비스(자체 서명)에 보낼 수 있게 — 시험에서만
     ...s3('BACKUP_S3'),
@@ -125,7 +127,7 @@ export async function openStage(port: number, env: NodeJS.ProcessEnv): Promise<S
     ? (await import('../../sql/postgres')).openPostgres(shared.DATABASE_URL!, 2)
     : (await import('../../sql/sqlite')).openSqlite(path.join(dirs[0], 'app.db'));
 
-  return {
+  current = {
     dirs,
     env: { ...shared, NODE_NAME: 'n1', DATA_DIR: dirs[0] },
     servers,
@@ -137,7 +139,9 @@ export async function openStage(port: number, env: NodeJS.ProcessEnv): Promise<S
       for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
     },
   };
+  return current;
 }
+let current: Stage;
 
 /** npm run … 으로 부르는 도구를 실제로 돌려 본다 */
 export const runTool = (stage: Stage, file: string, args: string[] = [], env: NodeJS.ProcessEnv = {}) =>
@@ -230,6 +234,18 @@ export async function join(nickname: string, agent?: string): Promise<Client> {
   return connect(r.token, r.me.id);
 }
 
+/** 운영자 설정 번호. 서버를 다루는 사람처럼 도구로 알아낸다 */
+export const adminCode = async () => /\d{8}/.exec((await runTool(current, 'admin.ts', ['code'])).out)?.[0] ?? '';
+
+export const ADMIN_PIN = '482913';
+/** 운영자로 들어온다. 운영자 화면은 2단계 비밀번호를 정해야 열린다 */
+export async function joinAdmin(): Promise<Client> {
+  const r = await register('운영자', ADMIN_PHONE);
+  const c = await connect(r.token, r.me.id);
+  await c.ask('pin:set', { pin: ADMIN_PIN, setup: await adminCode() });
+  return c;
+}
+
 /** 접속이 되는지, 안 되면 왜 안 되는지 */
 export const tryConnect = (token: string) =>
   new Promise<any>((resolve) => {
@@ -274,12 +290,11 @@ export interface Pushed {
 }
 
 export async function openPushService(port: number) {
-  const { generate } = await import('selfsigned');
-  const pems = await generate([{ name: 'commonName', value: 'localhost' }], { algorithm: 'sha256' });
+  await ensureCert();
   const pushed: Pushed[] = [];
   const keys = new Map<string, { ecdh: crypto.ECDH; auth: Buffer }>();
   const server = https
-    .createServer({ key: pems.private, cert: pems.cert }, (req, res) => {
+    .createServer(serverPair()!, (req, res) => {
       const parts: Buffer[] = [];
       req.on('data', (chunk) => parts.push(chunk));
       req.on('end', () => {
@@ -319,6 +334,16 @@ function openPush(raw: Buffer, k: { ecdh: crypto.ECDH; auth: Buffer }): any {
   return JSON.parse(plain.subarray(0, plain.lastIndexOf(2)).toString());
 }
 
-export const JPEG = `data:image/jpeg;base64,${Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(900)]).toString('base64')}`;
+/** 겉모양만 갖춘 사진. 찍은 곳이 적힌 자리(APP1)와 설명 글도 붙어 있다 */
+const part = (mark: number, body: Buffer) => Buffer.concat([Buffer.from([0xff, mark, 0, 0].map((v, i) => (i === 2 ? (body.length + 2) >> 8 : i === 3 ? (body.length + 2) & 255 : v))), body]);
+export const JPEG = `data:image/jpeg;base64,${Buffer.concat([
+  Buffer.from([0xff, 0xd8]),
+  part(0xe0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0', 'latin1')),
+  part(0xe1, Buffer.from('Exif\0\0GPS-37.5665-126.9780')),
+  part(0xfe, Buffer.from('comment-secret')),
+  part(0xda, Buffer.from([1, 1, 0, 0, 63, 0])),
+  Buffer.from(crypto.randomBytes(900).map((v) => (v === 0xff ? 0 : v))),
+  Buffer.from([0xff, 0xd9]),
+]).toString('base64')}`;
 export const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 export const VOICE = `data:audio/webm;codecs=opus;base64,${Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), crypto.randomBytes(2000)]).toString('base64')}`;

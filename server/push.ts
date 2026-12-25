@@ -1,20 +1,19 @@
 // 푸시 알림(웹 푸시). 앱이 꺼져 있거나 화면에 없을 때 새 대화를 알린다.
 import fs from 'node:fs';
-import path from 'node:path';
 import * as webpush from 'web-push';
-import { DATA_DIR, VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY, VAPID_SUBJECT } from './config';
+import { PUSH_HOSTS, VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY, VAPID_SUBJECT } from './config';
 import * as db from './db';
+import { keyFile } from './keys';
 import type { NotifyPrefs } from '../shared/types';
 
 function loadKeys(): { publicKey: string; privateKey: string } {
   if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) return { publicKey: VAPID_PUBLIC_KEY, privateKey: VAPID_PRIVATE_KEY };
-  const file = path.join(DATA_DIR, 'vapid.json');
+  const file = keyFile('vapid.json');
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     // 이 열쇠가 바뀌면 기존 구독이 모두 무효가 되므로 한 번 만들어 계속 쓴다
     const made = webpush.generateVAPIDKeys();
-    fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(file, JSON.stringify(made), { mode: 0o600 });
     return made;
   }
@@ -23,6 +22,21 @@ const keys = loadKeys();
 webpush.setVapidDetails(VAPID_SUBJECT, keys.publicKey, keys.privateKey);
 
 export const publicKey = keys.publicKey;
+
+/**
+ * 구독 주소는 기기가 알려 주는 것이라 그대로 믿으면 안 된다. 아무 주소나 받으면 서버가 안쪽 망(다른 서버, 클라우드 관리 주소)에
+ * 대신 요청을 보내 주는 도구가 된다. 실제 푸시 서비스의 주소만 받는다.
+ */
+const PUSH_SERVICES = /^(fcm\.googleapis\.com|android\.googleapis\.com|(.+\.)?push\.apple\.com|(.+\.)?push\.services\.mozilla\.com|(.+\.)?notify\.windows\.com)$/;
+export function isPushService(endpoint: unknown): endpoint is string {
+  if (typeof endpoint !== 'string' || endpoint.length > 1000) return false;
+  try {
+    const u = new URL(endpoint);
+    return u.protocol === 'https:' && !u.username && !u.password && (PUSH_HOSTS.includes(u.host) || (!u.port && PUSH_SERVICES.test(u.hostname)));
+  } catch {
+    return false;
+  }
+}
 
 export interface PushPayload {
   title: string;
@@ -43,6 +57,8 @@ export interface PushOptions {
   topic?: string;
   /** 이 시간(초) 안에 전달되지 않으면 버린다. 기본 한 시간 */
   ttl?: number;
+  /** 보안 알림처럼 방해 금지 시간에도 보내야 하는 것 */
+  always?: boolean;
 }
 
 /** 푸시 서비스가 받는 topic 꼴(영문·숫자·-_ 32자 이내)로 */
@@ -74,12 +90,13 @@ export async function pushToUser(userId: string, payload: PushPayload, opts: Pus
     const subs = await db.listPushSubs(userId);
     if (!subs.length) return;
     const notify = await db.getNotify(userId);
-    if (isQuiet(notify)) return;
+    if (!opts.always && isQuiet(notify)) return;
     const { plain, ...full } = payload;
     const shown = notify.preview ? full : { ...full, title: '곁', body: plain, icon: undefined };
     const body = JSON.stringify({ ...shown, badge: await db.totalUnread(userId) });
     await Promise.all(
       subs.map(async (s) => {
+        if (!isPushService(s.endpoint)) return;
         try {
           await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, body, {
             TTL: opts.ttl ?? 60 * 60,

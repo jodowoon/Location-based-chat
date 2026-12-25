@@ -1,6 +1,7 @@
 node_modules
 client/dist
 data
+keys
 *.log
 .DS_Store
 .env

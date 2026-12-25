@@ -1,7 +1,7 @@
 // 화면 검사: 화면 없는 Chrome 두세 대로 실제 사용자처럼 가입·지도·대화·통화·운영까지 눌러 본다. npm run e2e
 import fs from 'node:fs';
 import path from 'node:path';
-import { SHOTS as OUT, build, cleanup, launch, reporter, startBots, startServer } from './common.mjs';
+import { SHOTS as OUT, build, cleanup, launch, openAdmin, reporter, startBots, startServer } from './common.mjs';
 
 fs.mkdirSync(OUT, { recursive: true });
 build();
@@ -112,7 +112,7 @@ try {
 
   // 프로필 → 대화
   // 사람들은 돌아다니므로 단추나 화면 끝에 가리지 않은 사람을 고른다
-  const spot = await a.evaluate(() => {
+  const findSpot = () => a.evaluate(() => {
     for (const el of document.querySelectorAll('.map .pin')) {
       const b = el.getBoundingClientRect();
       const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
@@ -120,6 +120,8 @@ try {
     }
     return null;
   });
+  let spot = await findSpot();
+  for (let i = 0; i < 20 && !spot; i++) { await a.waitForTimeout(1000); spot = await findSpot(); }
   await a.touchscreen.tap(spot.x, spot.y);
   await a.waitForSelector('.profile-sheet');
   await a.waitForTimeout(500);
@@ -207,14 +209,15 @@ try {
   const bPin = a.locator('.pin', { has: a.locator('.pin-card b', { hasText: '나래' }) });
   await bPin.first().waitFor({ timeout: 8000 });
   ok('새로 접속한 사람이 내 지도에 바로 나타난다', true);
-  await bPin.first().tap({ force: true });
+  // 걸어 다니는 봇의 핀이 그 위에 겹쳐 있을 수 있어 자리가 아니라 그 핀을 누른다
+  await bPin.first().dispatchEvent('click');
   await a.waitForSelector('.profile-sheet');
   // 대화를 나누기 전에는 통화가 잠겨 있다
   ok('대화 전에는 프로필의 통화 버튼이 잠겨 있고 이유가 적혀 있다', (await a.locator('.profile-calls.locked').count()) === 1 && /대화를 나눈 뒤/.test(await a.locator('.profile-note').innerText()), await a.locator('.profile-note').innerText());
   await a.waitForTimeout(500);
   await a.locator('.profile-calls .btn').nth(1).tap({ force: true });
   await a.waitForTimeout(700);
-  ok('잠긴 통화 버튼을 누르면 안내만 나오고 전화는 걸리지 않는다', (await a.locator('.call').count()) === 0 && (await b.locator('.call').count()) === 0 && /대화를 나눈 뒤/.test(await a.locator('.toast').first().innerText().catch(() => '')));
+  ok('잠긴 통화 버튼을 누르면 안내만 나오고 전화는 걸리지 않는다', (await a.locator('.call').count()) === 0 && (await b.locator('.call').count()) === 0 && (await a.locator('.toast', { hasText: '대화를 나눈 뒤' }).count()) > 0, await a.locator('.toasts').innerText());
   await shot(a, '20-통화-잠김.png');
   await a.tap('.profile-sheet .btn.primary');
   await a.waitForSelector('.room');
@@ -307,7 +310,7 @@ try {
   await signup(c, '010-5555-0009', '운영자');
   await c.waitForSelector('.tabbar', { timeout: 15000 });
   await c.locator('.tabbar button').nth(3).tap();
-  await c.locator('.admin-entry').tap();
+  await openAdmin(c, server);
   await c.waitForSelector('.stat-grid dd');
   await c.waitForTimeout(5500);
   const statText = await c.locator('.stat-grid').innerText();

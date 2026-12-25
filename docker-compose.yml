@@ -1,8 +1,9 @@
 # 서버 한 대에 올리는 구성: 앱 + 자동 HTTPS(Caddy) + 통화 중계(coturn)
 #   1) .env.example 을 .env 로 복사해 값을 채운다
 #   2) 도메인의 A 레코드를 이 서버 주소로 돌린다 (통화 중계용 turn.도메인 도 함께)
-#   3) docker compose up -d --build
-# 열어야 하는 포트: 80, 443 (웹) · 3478 tcp/udp, 5349 tcp, 49160-49200 udp (통화 중계)
+#   3) mkdir -p data keys && sudo chown 1000:1000 data keys && chmod 700 data keys   (앱은 관리자가 아닌 계정으로 돈다)
+#   4) docker compose up -d --build
+# 열어야 하는 포트: 80, 443 (웹) · 3478 tcp/udp, 5349 tcp, 49160-49999 udp (통화 중계)
 services:
   app:
     build: .
@@ -10,9 +11,18 @@ services:
     env_file: .env
     environment:
       TURN_URLS: turn:turn.${DOMAIN}:3478,turns:turn.${DOMAIN}:5349
-      TURN_SECRET: ${TURN_SECRET}
+      TURN_SECRET: ${TURN_SECRET:?.env 의 TURN_SECRET 을 채워 주세요}
+      # 이 이름으로 온 요청만 받는다
+      PUBLIC_HOSTS: ${DOMAIN}
     volumes:
       - ./data:/data
+      # 잠근 자료를 푸는 열쇠는 자료와 따로 둔다. data 폴더만 새어 나가면 대화를 읽을 수 없다
+      - ./keys:/keys
+    # 앱이 뚫리더라도 할 수 있는 일을 줄인다: 프로그램 파일을 바꿀 수 없고, 관리자 권한을 얻을 수 없다
+    read_only: true
+    tmpfs: ['/tmp:mode=1777,size=256m']
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
     # 접속이 몰려도 파일 열기 한도에 걸리지 않게 (연결 하나가 파일 하나)
     ulimits:
       nofile: { soft: 200000, hard: 200000 }
@@ -47,7 +57,7 @@ services:
       - --listening-port=3478
       - --tls-listening-port=5349
       - --min-port=49160
-      - --max-port=49200
+      - --max-port=49999
       - --external-ip=${PUBLIC_IP}
       - --fingerprint
       - --no-cli

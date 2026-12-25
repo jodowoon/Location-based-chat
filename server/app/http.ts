@@ -4,20 +4,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import compression from 'compression';
-import { DIST_DIR, MAP_TILES, METRICS_TOKEN, NODE_NAME, TRUST_PROXY, TWA_PACKAGE, TWA_SHA256, WORKER_SLOT } from '../config';
+import { ADMIN_PIN_MS, DIST_DIR, IS_PROD, MAP_TILES, METRICS_TOKEN, NODE_NAME, TWA_PACKAGE, TWA_SHA256, WORKER_SLOT } from '../config';
 import * as auth from '../auth';
 import * as db from '../db';
 import * as storage from '../storage';
 import { searchPlaces } from '../geocode';
+import { sameText } from '../keys';
 import { MIN_AGE } from '../../shared/types';
+import { clientIp, counter, getHttpsPort, hostOk, isNearby, isPlainLan, isSecure, originOk, sessionCookie, tokenOf } from './guard';
+import { bindInstall } from './install';
+import { kickSessions } from './io';
+import { warn } from './security';
 import { AppError, cleanNickname, deviceName, newId, requireAgreement, requireBirthDate, sha256 } from './validate';
 
 export const app = express();
 app.disable('x-powered-by');
-if (TRUST_PROXY) app.set('trust proxy', TRUST_PROXY);
-app.use(compression());
-app.use(express.json({ limit: '32kb' }));
-
 const tileOrigin = (() => {
   try {
     const u = new URL(MAP_TILES.url.replace('{s}', 'a').replace(/[{}]/g, ''));
@@ -26,24 +27,65 @@ const tileOrigin = (() => {
     return 'https:';
   }
 })();
-const CSP = [
+// 화면이 쓸 수 있는 것을 하나하나 적어 둔다. 나쁜 코드가 끼어들어도 다른 곳에서 코드를 불러오거나 자료를 밖으로 보낼 수 없다
+const csp = (host: string, secure: boolean) =>
+  [
   "default-src 'self'",
   `img-src 'self' data: blob: ${tileOrigin}`,
   "style-src 'self' 'unsafe-inline'",
-  "connect-src 'self' ws: wss:",
+  `connect-src 'self' ${secure ? 'wss' : 'ws'}://${host}`,
   "media-src 'self' blob:",
   "worker-src 'self'",
+  "object-src 'none'",
+  "form-action 'self'",
   "frame-ancestors 'none'",
-  "base-uri 'self'",
-].join('; ');
+  "base-uri 'none'",
+  ].join('; ');
 
-app.use((_req, res, next) => {
+/** 1분 동안 한 주소에서 받을 요청 수. 이동통신은 여러 사람이 한 주소를 함께 쓰므로 넉넉히 둔다 */
+const PER_MINUTE = { api: 240, all: 3000 };
+const hits = counter(60_000);
+
+app.use((req, res, next) => {
+  const secure = isSecure(req);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Content-Security-Policy', CSP);
-  res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self)');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self), payment=(), usb=(), serial=(), bluetooth=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  // 감시 도구는 서버 안쪽 이름(app:3000)으로 부른다. 둘 다 이름을 속여도 얻을 것이 없다
+  if (!hostOk(req) && !['/healthz', '/metrics'].includes(req.path)) {
+    res.status(421).end();
+    return;
+  }
+  res.setHeader('Content-Security-Policy', csp(req.headers.host ?? '', secure));
+  // 정식 주소로 운영할 때: 앞으로 이 이름은 늘 https 로만 열게 한다
+  if (secure && IS_PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+
+  const ip = clientIp(req);
+  const api = req.path.startsWith('/api/');
+  if (hits.add(ip) > PER_MINUTE.all || (api && hits.add(`api:${ip}`) > PER_MINUTE.api)) {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({ error: '요청이 너무 많아요. 잠시 뒤에 다시 해 주세요' });
+    return;
+  }
+  if (api) res.setHeader('Cache-Control', 'no-store');
+  if (!['GET', 'HEAD'].includes(req.method) && !originOk(req)) {
+    res.status(403).json({ error: '다른 사이트에서 보낸 요청이에요' });
+    return;
+  }
+  if (isPlainLan(req) && !['/install', '/gyeot-ca.crt', '/healthz'].includes(req.path)) {
+    // 인증서를 이미 설치한 사람은 화면 아래의 "곁 열기"로 바로 들어간다
+    if (req.method === 'GET' && !api) res.redirect('/install');
+    else res.status(403).json({ error: `보안 연결(https, ${getHttpsPort()}번)로 접속해 주세요` });
+    return;
+  }
   next();
 });
+app.use(compression());
+app.use(express.json({ limit: '32kb' }));
+bindInstall(app);
 
 app.get('/healthz', async (_req, res) => {
   try {
@@ -54,12 +96,9 @@ app.get('/healthz', async (_req, res) => {
   }
 });
 
-const bearer = (req: express.Request) => String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
-
 // 감시 도구(Prometheus 등)가 읽어 가는 수치. 암호(METRICS_TOKEN)를 정해 두었을 때만 열린다.
 app.get('/metrics', async (req, res) => {
-  const given = bearer(req) || String(req.query.token ?? '');
-  if (!METRICS_TOKEN || given !== METRICS_TOKEN) {
+  if (!METRICS_TOKEN || !sameText(tokenOf(req) ?? '', METRICS_TOKEN)) {
     res.status(404).end();
     return;
   }
@@ -104,12 +143,12 @@ class HttpError extends Error {
   }
 }
 
-function authRoute(fn: (req: express.Request) => Promise<unknown>): express.RequestHandler {
+function authRoute(fn: (req: express.Request, res: express.Response) => Promise<unknown>): express.RequestHandler {
   return async (req, res) => {
     try {
-      res.json(await fn(req));
+      res.json(await fn(req, res));
     } catch (e) {
-      if (e instanceof auth.AuthError) res.status(e.status).json({ error: e.message });
+      if (e instanceof auth.AuthError) res.status(e.status).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
       else if (e instanceof HttpError) res.status(e.status).json({ error: e.message, ...e.extra });
       else if (e instanceof AppError) res.status(400).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
       else {
@@ -120,35 +159,83 @@ function authRoute(fn: (req: express.Request) => Promise<unknown>): express.Requ
   };
 }
 
-async function startSession(userId: string, req: express.Request) {
+/** how.isNew: 방금 가입했다, how.pinned: 2단계 비밀번호까지 확인했다 */
+async function startSession(userId: string, req: express.Request, res: express.Response, how: { isNew?: boolean; pinned?: boolean } = {}) {
   const suspended = await db.getSuspension(userId);
   if (suspended) throw new HttpError('이용이 제한된 계정이에요', 403, { suspended });
+  const device = deviceName(req.headers['user-agent']);
+  // 새 기기에 열쇠를 주기 전에, 이미 쓰고 있는 기기들에 알린다
+  if (!how.isNew) warn(userId, `새 기기(${device || '알 수 없는 기기'})에서 로그인했어요. 본인이 아니면 '로그인한 기기'에서 바로 로그아웃시키세요.`);
   const token = crypto.randomBytes(32).toString('hex');
-  await db.createSession(sha256(token), newId(), userId, deviceName(req.headers['user-agent']));
-  return { token, me: (await db.getMe(userId))! };
+  await db.createSession(sha256(token), newId(), userId, device, how.pinned);
+  const me = (await db.getMe(userId))!;
+  // 브라우저(늘 Origin 을 붙인다)에는 화면의 코드가 읽을 수 없는 쿠키로만 준다. 도구와 검사에는 본문으로 준다
+  if (req.headers.origin === undefined) return { token, me };
+  res.setHeader('Set-Cookie', sessionCookie(req, token));
+  return { me };
 }
 
-app.post('/api/auth/request', authRoute((req) => auth.requestCode(req.body?.phone, req.ip ?? 'unknown')));
+/** 휴대폰 인증을 마친 기존 회원. 2단계 비밀번호를 정해 두었으면 그것까지 확인해야 들어온다 */
+async function enter(userId: string, verified: auth.VerifiedPhone, req: express.Request, res: express.Response) {
+  const pin = await auth.needsPin(userId);
+  return pin ? { pinTicket: await auth.issueTicket(verified, userId), resetAt: pin.resetAt } : startSession(userId, req, res);
+}
+
+app.post('/api/auth/request', authRoute((req) => auth.requestCode(req.body?.phone, clientIp(req), isNearby(req))));
 
 app.post(
   '/api/auth/verify',
-  authRoute(async (req) => {
-    const verified = await auth.verifyCode(req.body?.phone, req.body?.code);
+  authRoute(async (req, res) => {
+    const verified = await auth.verifyCode(req.body?.phone, req.body?.code, clientIp(req));
     const userId = await db.getUserIdByPhone(verified.phoneHash);
-    // 이미 가입한 번호면 바로 로그인, 처음이면 약관 동의와 닉네임을 받으러 간다
-    return userId ? startSession(userId, req) : { ticket: await auth.issueTicket(verified) };
+    // 이미 가입한 번호면 로그인, 처음이면 약관 동의와 닉네임을 받으러 간다
+    return userId ? enter(userId, verified, req, res) : { ticket: await auth.issueTicket(verified) };
+  }),
+);
+
+app.post(
+  '/api/auth/pin',
+  authRoute(async (req, res) => {
+    const userId = await auth.peekPinTicket(req.body?.ticket);
+    await auth.checkPin(userId, req.body?.pin);
+    await auth.redeemTicket(req.body?.ticket);
+    await db.pins.cancelReset(userId); // 문자와 비밀번호를 모두 통과했으니 본인이다
+    return startSession(userId, req, res, { pinned: true });
+  }),
+);
+
+// 비밀번호를 잊었다. 번호를 훔친 사람일 수도 있으므로 곧바로 없애지 않고, 본인의 다른 기기에 알리고 기다린다
+app.post(
+  '/api/auth/pin-reset',
+  authRoute(async (req) => {
+    const userId = await auth.peekPinTicket(req.body?.ticket);
+    const resetAt = await auth.askPinReset(userId);
+    warn(userId, "누군가 2단계 비밀번호를 초기화해 달라고 했어요. 본인이 아니면 내 정보의 '2단계 비밀번호'에서 새로 정해 주세요.");
+    return { resetAt };
+  }),
+);
+
+app.post(
+  '/api/auth/logout',
+  authRoute(async (req, res) => {
+    const token = tokenOf(req);
+    const session = token ? await db.getSession(sha256(token)) : null;
+    // 이 기기의 로그인과 알림만 지운다. 다른 기기는 그대로다
+    if (session) kickSessions(await db.sessions.remove(session.me.id, [session.sessionId]), false);
+    res.setHeader('Set-Cookie', sessionCookie(req, null));
+    return {};
   }),
 );
 
 app.post(
   '/api/auth/signup',
-  authRoute(async (req) => {
+  authRoute(async (req, res) => {
     const verified = await auth.peekTicket(req.body?.ticket);
     const existing = await db.getUserIdByPhone(verified.phoneHash);
     if (existing) {
       // 표를 받은 뒤 같은 번호로 다른 기기에서 먼저 가입을 끝냈다면 그 계정으로 들어간다
       await auth.redeemTicket(req.body?.ticket);
-      return startSession(existing, req);
+      return enter(existing, verified, req, res);
     }
     if (await auth.isUnderageLocked(verified.phoneHash)) {
       throw new AppError(`만 ${MIN_AGE}세 미만은 이용할 수 없어요`, 'underage');
@@ -168,12 +255,22 @@ app.post(
     await auth.redeemTicket(req.body?.ticket);
     const id = newId();
     await db.createUser({ id, nickname, birthDate, ...verified });
-    return startSession(id, req);
+    return startSession(id, req, res, { isNew: true });
   }),
 );
 
+/** 로그인한 사람의 요청이면 누구인지. 아니면 null */
+async function whoIs(req: express.Request) {
+  const token = tokenOf(req);
+  const session = token ? await db.getSession(sha256(token)) : null;
+  return session && !session.suspended ? session : null;
+}
+
 app.get('/api/geocode', async (req, res) => {
   try {
+    const session = await whoIs(req);
+    if (!session) return void res.status(401).json({ error: '로그인이 필요해요', places: [] });
+    if (hits.add(`geo:${session.me.id}`) > 30) return void res.status(429).json({ error: '검색을 너무 자주 하고 있어요. 잠시만요', places: [] });
     res.json({ places: await searchPlaces(String(req.query.q ?? '')) });
   } catch {
     res.status(502).json({ error: '지금은 검색할 수 없어요', places: [] });
@@ -182,18 +279,8 @@ app.get('/api/geocode', async (req, res) => {
 
 // ── 화면에서 난 오류. 누구의 화면인지는 받지도 적지도 않는다
 
-const errorHits = new Map<string, number>();
-let errorTotal = 0;
-setInterval(() => {
-  errorHits.clear();
-  errorTotal = 0;
-}, 60_000).unref();
-
 app.post('/api/client-error', async (req, res) => {
-  const ip = req.ip ?? 'unknown';
-  const hits = (errorHits.get(ip) ?? 0) + 1;
-  errorHits.set(ip, hits);
-  if (hits > 10 || ++errorTotal > 120) {
+  if (hits.add(`error:${clientIp(req)}`) > 10 || hits.add('errors') > 120) {
     res.status(429).end();
     return;
   }
@@ -227,10 +314,12 @@ app.get('/uploads/{*path}', async (req, res) => {
   }
   const isPublic = !key.includes('/');
   if (!isPublic) {
-    const token = bearer(req);
-    const session = token ? await db.getSession(sha256(token)) : null;
+    const session = await whoIs(req);
     const allowed =
-      !!session && !session.suspended && (key.startsWith('chat/') ? await db.canOpenFile(url, session.me.id) : key.startsWith('reports/') && session.me.isAdmin);
+      !!session &&
+      (key.startsWith('chat/')
+        ? await db.canOpenFile(url, session.me.id)
+        : key.startsWith('reports/') && session.me.isAdmin && session.me.hasPin && Date.now() - session.pinAt < ADMIN_PIN_MS);
     if (!allowed) {
       res.status(session ? 404 : 401).end();
       return;

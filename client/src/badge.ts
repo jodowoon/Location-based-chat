@@ -4,7 +4,7 @@ import { useStore } from './store';
 let shown = -1;
 
 useStore.subscribe((s) => {
-  if (!s.ready && s.token) return; // 아직 개수를 모른다
+  if (!s.ready && s.signedIn) return; // 아직 개수를 모른다
   const n = Object.values(s.rooms).reduce((sum, r) => sum + r.unread, 0);
   if (n === shown) return;
   shown = n;

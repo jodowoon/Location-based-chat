@@ -3,12 +3,14 @@
 // 실제로 DB 에 묻는 방법은 sql/ 에 있다: 기본은 SQLite 파일 하나, DATABASE_URL 을 주면 PostgreSQL.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATABASE_URL, DATA_DIR, NODE_NAME, PG_POOL, SESSION_KEEP_MS, TTL_MS } from './config';
+import { DATABASE_URL, DATA_DIR, NODE_NAME, PG_POOL, PIN_LOCK_MS, PIN_MAX_TRIES, SESSION_KEEP_MS, SESSION_MAX_MS, TTL_MS } from './config';
+import * as keys from './keys';
 import { slots, type Conn, type Driver, type Param } from './sql/driver';
 import { openSqlite } from './sql/sqlite';
 import { HISTORY_PAGE, INTERESTS, LEGAL_VERSION } from '../shared/types';
 import type {
   AdminError,
+  AdminLog,
   AdminUser,
   CallKind,
   Device,
@@ -122,6 +124,7 @@ interface UserRow {
   suspended_until: number;
   suspended_reason: string | null;
   created_at: number;
+  pin_hash: string | null;
 }
 
 /** 운영자 번호(환경 변수)의 해시. auth 가 시작할 때 채운다 */
@@ -160,6 +163,7 @@ const toMe = (r: UserRow): Me => ({
   phoneTail: r.phone_tail,
   needsConsent: r.consent_version !== LEGAL_VERSION,
   needsBirthDate: !r.birth_date,
+  hasPin: !!r.pin_hash,
   isAdmin: adminPhoneHashes.has(r.phone_hash),
 });
 
@@ -172,6 +176,9 @@ export interface NewUser {
   phoneTail: string;
   birthDate: string;
 }
+
+/** 생년월일은 잠가서 적는다. 나이를 확인한 뒤에는 다시 꺼내 볼 일이 없다 */
+const sealBirth = (userId: string, birthDate: string) => keys.seal(birthDate, `birth:${userId}`);
 
 const CONSENT_DOCS = ['terms', 'privacy', 'location', 'age14'] as const;
 
@@ -186,7 +193,7 @@ export async function createUser(u: NewUser): Promise<void> {
   await tx(async (c) => {
     await c.run(
       'INSERT INTO users (id, phone_hash, phone_tail, nickname, birth_date, consent_version, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-      u.id, u.phoneHash, u.phoneTail, u.nickname, u.birthDate, LEGAL_VERSION, now,
+      u.id, u.phoneHash, u.phoneTail, u.nickname, sealBirth(u.id, u.birthDate), LEGAL_VERSION, now,
     );
     await insertConsents(c, u.id, now);
   });
@@ -195,7 +202,7 @@ export async function createUser(u: NewUser): Promise<void> {
 /** 약관이 바뀌었거나 예전에 가입한 사람이 다시 동의할 때 */
 export async function recordConsent(userId: string, birthDate: string | null): Promise<void> {
   await tx(async (c) => {
-    await c.run('UPDATE users SET consent_version = $1, birth_date = COALESCE($2, birth_date) WHERE id = $3', LEGAL_VERSION, birthDate, userId);
+    await c.run('UPDATE users SET consent_version = $1, birth_date = COALESCE($2, birth_date) WHERE id = $3', LEGAL_VERSION, birthDate && sealBirth(userId, birthDate), userId);
     await insertConsents(c, userId, Date.now());
   });
 }
@@ -259,8 +266,7 @@ export async function deleteUser(id: string): Promise<DeletedUser> {
       await c.run('DELETE FROM rooms WHERE id = $1', roomId);
     }
     for (const roomId of groups) {
-      const sent = await c.all<{ body: string }>("DELETE FROM messages WHERE room_id = $1 AND sender_id = $2 RETURNING body, kind", roomId, id);
-      out.files.push(...sent.map((m) => m.body).filter((b) => b.startsWith('/uploads/')));
+      out.files.push(...filesOf(await c.all<BodyRow>('DELETE FROM messages WHERE room_id = $1 AND sender_id = $2 RETURNING room_id, sender_id, kind, body', roomId, id)));
       await dropMember(c, roomId, id);
     }
     await c.run('DELETE FROM users WHERE id = $1', id);
@@ -270,18 +276,33 @@ export async function deleteUser(id: string): Promise<DeletedUser> {
 
 // ───────── 로그인한 기기
 
-export const createSession = (tokenHash: string, id: string, userId: string, device: string) => {
+/** pinned: 2단계 비밀번호까지 확인하고 들어왔는가 */
+export const createSession = (tokenHash: string, id: string, userId: string, device: string, pinned = false) => {
   const now = Date.now();
-  return db.run('INSERT INTO sessions (token_hash, id, user_id, device, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6)', tokenHash, id, userId, device, now, now);
+  return db.run(
+    'INSERT INTO sessions (token_hash, id, user_id, device, created_at, last_seen_at, pin_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+    tokenHash, id, userId, device, now, now, pinned ? now : 0,
+  );
 };
 
+export interface Session {
+  me: Me;
+  sessionId: string;
+  suspended: Suspension | null;
+  /** 이 기기에서 2단계 비밀번호를 마지막으로 확인한 시각. 확인한 적이 없으면 0 */
+  pinAt: number;
+  /** 이 기기가 로그인한 시각 */
+  since: number;
+}
+
 /** 열쇠의 주인과 정지 여부. 오래 쓰지 않아 만료된 열쇠는 없는 것으로 친다 */
-export async function getSession(tokenHash: string): Promise<{ me: Me; sessionId: string; suspended: Suspension | null } | null> {
-  const r = await db.get<UserRow & { session_id: string }>(
-    'SELECT u.*, s.id AS session_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.last_seen_at > $2',
-    tokenHash, Date.now() - SESSION_KEEP_MS,
+export async function getSession(tokenHash: string): Promise<Session | null> {
+  const now = Date.now();
+  const r = await db.get<UserRow & { session_id: string; pin_at: number; session_at: number }>(
+    'SELECT u.*, s.id AS session_id, s.pin_at, s.created_at AS session_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.last_seen_at > $2 AND s.created_at > $3',
+    tokenHash, now - SESSION_KEEP_MS, now - SESSION_MAX_MS,
   );
-  return r ? { me: toMe(r), sessionId: r.session_id, suspended: toSuspension(r) } : null;
+  return r ? { me: toMe(r), sessionId: r.session_id, suspended: toSuspension(r), pinAt: r.pin_at, since: r.session_at } : null;
 }
 
 export const sessions = {
@@ -300,7 +321,50 @@ export const sessions = {
       if (gone.length) await c.run(`DELETE FROM push_subs WHERE session_id IN (${slots(gone.length)})`, ...gone.map((g) => g.id));
       return gone.map((g) => g.id);
     }),
-  purge: () => db.run('DELETE FROM sessions WHERE last_seen_at < $1', Date.now() - SESSION_KEEP_MS),
+  setPinned: (id: string) => db.run('UPDATE sessions SET pin_at = $1 WHERE id = $2', Date.now(), id),
+  /** 비밀번호가 바뀌었다. 다른 기기에서 예전에 확인한 것은 무효로 한다 */
+  unpinOthers: (userId: string, keep: string) => db.run('UPDATE sessions SET pin_at = 0 WHERE user_id = $1 AND id <> $2', userId, keep),
+  /** 이 가운데 아직 살아 있는 로그인 */
+  alive: async (ids: string[]) =>
+    ids.length ? (await db.all<{ id: string }>(`SELECT id FROM sessions WHERE id IN (${slots(ids.length)})`, ...ids)).map((r) => r.id) : [],
+  purge: () => db.run('DELETE FROM sessions WHERE last_seen_at < $1 OR created_at < $2', Date.now() - SESSION_KEEP_MS, Date.now() - SESSION_MAX_MS),
+};
+
+// ───────── 2단계 비밀번호
+
+export const pins = {
+  get: async (userId: string) => {
+    const r = await db.get<{ pin_hash: string | null; pin_reset_at: number | null; pin_set_at: number; pin_by_at: number }>(
+      'SELECT pin_hash, pin_reset_at, pin_set_at, pin_by_at FROM users WHERE id = $1',
+      userId,
+    );
+    return r?.pin_hash ? { hash: r.pin_hash, resetAt: r.pin_reset_at, setAt: r.pin_set_at, byAt: r.pin_by_at } : null;
+  },
+  /** 처음 정한다. 언제, 언제 로그인한 기기가 정했는지 남긴다. 그 사이 다른 기기가 먼저 정했으면 false */
+  create: async (userId: string, hash: string, sessionSince: number) =>
+    (await db.run(
+      'UPDATE users SET pin_hash = $1, pin_tries = 0, pin_locked_until = 0, pin_reset_at = NULL, pin_set_at = $2, pin_by_at = $3 WHERE id = $4 AND pin_hash IS NULL',
+      hash, Date.now(), sessionSince, userId,
+    )) === 1,
+  /** 바꾸거나(hash) 없앤다(null). 잠금과 초기화 예약도 함께 풀린다 */
+  set: (userId: string, hash: string | null) =>
+    db.run('UPDATE users SET pin_hash = $1, pin_tries = 0, pin_locked_until = 0, pin_reset_at = NULL WHERE id = $2', hash, userId),
+  /** 맞춰 보기 전에 횟수부터 올린다(한꺼번에 여러 번 보내 비켜 가지 못하게). 잠겨 있거나 횟수를 넘겼으면 null */
+  addTry: async (userId: string) => {
+    const r = await db.get<{ pin_hash: string; pin_tries: number }>(
+      'UPDATE users SET pin_tries = pin_tries + 1 WHERE id = $1 AND pin_hash IS NOT NULL AND pin_locked_until <= $2 RETURNING pin_hash, pin_tries',
+      userId, Date.now(),
+    );
+    return r && r.pin_tries <= PIN_MAX_TRIES ? { hash: r.pin_hash, left: PIN_MAX_TRIES - r.pin_tries } : null;
+  },
+  lock: (userId: string) => db.run('UPDATE users SET pin_locked_until = $1, pin_tries = 0 WHERE id = $2', Date.now() + PIN_LOCK_MS, userId),
+  passed: (userId: string) => db.run('UPDATE users SET pin_tries = 0 WHERE id = $1', userId),
+  cancelReset: (userId: string) => db.run('UPDATE users SET pin_reset_at = NULL WHERE id = $1', userId),
+  /** 초기화를 예약한다. 이미 예약돼 있으면 그 시각 그대로 */
+  askReset: async (userId: string, at: number) => {
+    await db.run('UPDATE users SET pin_reset_at = $1 WHERE id = $2 AND pin_reset_at IS NULL', at, userId);
+    return (await db.get<{ pin_reset_at: number }>('SELECT pin_reset_at FROM users WHERE id = $1', userId))!.pin_reset_at;
+  },
 };
 
 // ───────── 푸시 알림 구독
@@ -312,12 +376,15 @@ export interface PushSub {
 }
 
 /** 같은 기기에 다른 사람이 로그인하면 그 기기의 알림은 새 사람 것이 된다 */
-export const savePushSub = (userId: string, sessionId: string, sub: PushSub) =>
-  db.run(
+export const savePushSub = async (userId: string, sessionId: string, sub: PushSub) => {
+  await db.run(
     `INSERT INTO push_subs (endpoint, user_id, session_id, p256dh, auth, created_at) VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, session_id = excluded.session_id, p256dh = excluded.p256dh, auth = excluded.auth`,
     sub.endpoint, userId, sessionId, sub.p256dh, sub.auth, Date.now(),
   );
+  // 한 사람이 구독을 끝없이 쌓아 메시지 하나에 수많은 요청이 나가게 하지 못하도록 최근 것만 남긴다
+  await db.run('DELETE FROM push_subs WHERE user_id = $1 AND endpoint NOT IN (SELECT endpoint FROM push_subs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 10)', userId);
+};
 
 export const deletePushSub = (endpoint: string, userId?: string) =>
   userId
@@ -360,24 +427,45 @@ interface MessageRow {
   p_sender?: string | null;
   p_kind?: MessageKind | null;
   p_body?: string | null;
+  /** 이 사람에게는 인용한 글을 보여 주면 안 된다 (들어오기 전의 글이거나 차단한 사이의 글) */
+  p_hidden?: number;
 }
 
-const toMessage = (r: MessageRow): Message => ({
+/** 두 사람이 차단한 사이가 아니다. 들어가는 값은 코드에 적힌 열 이름과 자리표뿐이다 */
+const notBlocked = (x: string, y: string) =>
+  `NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.user_id = ${x} AND b.blocked_id = ${y}) OR (b.user_id = ${y} AND b.blocked_id = ${x}))`;
+
+// 본문은 잠가서 적는다. 어느 방의 누구 말인지를 함께 묶어 두어, 잠긴 채로 다른 방에 옮겨 붙이면 풀리지 않는다
+type BodyRow = Pick<MessageRow, 'room_id' | 'sender_id' | 'kind' | 'body'>;
+const bodyAad = (roomId: string, senderId: string) => `message:${roomId}:${senderId}`;
+const openBody = (r: BodyRow) => (r.kind === 'deleted' ? '' : keys.open(r.body, bodyAad(r.room_id, r.sender_id)));
+const isFile = (kind: MessageKind) => kind === 'image' || kind === 'voice';
+const filesOf = (rows: BodyRow[]) => rows.filter((r) => isFile(r.kind)).map(openBody).filter((b) => b !== null);
+const quote = (r: MessageRow) =>
+  r.p_kind === 'text' ? [...(keys.open(r.p_body ?? '', bodyAad(r.room_id, r.p_sender ?? '')) ?? '')].slice(0, 80).join('') : '';
+
+/** body 를 주면 방금 받은 글이라 풀 필요가 없다. 풀 수 없는 글은 지워진 것으로 보인다 */
+const toMessage = (r: MessageRow, body = openBody(r)): Message => ({
   id: r.id,
   roomId: r.room_id,
   senderId: r.sender_id,
-  kind: r.kind,
-  body: r.body,
+  kind: body === null ? 'deleted' : r.kind,
+  body: body ?? '',
   createdAt: r.created_at,
   ...(r.sec ? { sec: r.sec } : {}),
   ...(r.client_id ? { clientId: r.client_id } : {}),
   // 원래 메시지가 24시간이 지나 사라졌으면 지워진 것으로 보인다
   ...(r.reply_to
-    ? { replyTo: { id: r.reply_to, senderId: r.p_sender ?? '', kind: r.p_kind ?? 'deleted', body: r.p_kind === 'text' ? [...(r.p_body ?? '')].slice(0, 80).join('') : '' } }
+    ? { replyTo: { id: r.reply_to, senderId: r.p_sender ?? '', kind: r.p_hidden ? 'deleted' : (r.p_kind ?? 'deleted'), body: r.p_hidden ? '' : quote(r) } }
     : {}),
 });
 
-const MESSAGE_SELECT = `SELECT m.*, p.sender_id AS p_sender, p.kind AS p_kind, p.body AS p_body FROM messages m LEFT JOIN messages p ON p.id = m.reply_to`;
+const MESSAGE_COLS = 'm.*, p.sender_id AS p_sender, p.kind AS p_kind, p.body AS p_body';
+const MESSAGE_SELECT = `SELECT ${MESSAGE_COLS} FROM messages m LEFT JOIN messages p ON p.id = m.reply_to`;
+/** $1 이 볼 수 있는 글만: 그 방에 들어온 뒤의 것이고, 차단한 사이의 말이 아니다 */
+const VISIBLE_SELECT = `SELECT ${MESSAGE_COLS}, CASE WHEN p.created_at < me.joined_at OR NOT (${notBlocked('$1', 'p.sender_id')}) THEN 1 ELSE 0 END AS p_hidden
+  FROM messages m LEFT JOIN messages p ON p.id = m.reply_to JOIN room_members me ON me.room_id = m.room_id AND me.user_id = $1
+  WHERE m.created_at >= me.joined_at AND ${notBlocked('$1', 'm.sender_id')}`;
 
 async function withReactions(c: Conn, list: Message[]): Promise<Message[]> {
   if (!list.length) return list;
@@ -468,8 +556,8 @@ async function roomViews(viewerId: string, roomId: string | null, c: Conn = db):
        me.spoke AS my_spoke, me.muted, peer.spoke AS peer_spoke, peer.read_at AS peer_read,
        u.id AS u_id, u.nickname, u.bio, u.avatar, u.tags, u.status, u.status_until,
        (SELECT COUNT(*) FROM room_members n WHERE n.room_id = r.id) AS members,
-       (SELECT COUNT(*) FROM messages x WHERE x.room_id = r.id AND x.sender_id <> $1 AND x.created_at > me.read_at AND ${COUNTED}) AS unread,
-       (SELECT MAX(x.id) FROM messages x WHERE x.room_id = r.id AND x.created_at >= me.joined_at) AS last_id
+       (SELECT COUNT(*) FROM messages x WHERE x.room_id = r.id AND x.sender_id <> $1 AND x.created_at > me.read_at AND ${COUNTED} AND ${notBlocked('$1', 'x.sender_id')}) AS unread,
+       (SELECT MAX(x.id) FROM messages x WHERE x.room_id = r.id AND x.created_at >= me.joined_at AND ${notBlocked('$1', 'x.sender_id')}) AS last_id
      FROM room_members me JOIN rooms r ON r.id = me.room_id
      LEFT JOIN room_members peer ON r.kind = 'direct' AND peer.room_id = r.id AND peer.user_id <> me.user_id
      LEFT JOIN users u ON u.id = peer.user_id
@@ -536,14 +624,12 @@ export interface Page {
 /** 지난 대화를 최근 것부터 한 쪽씩. 단체방은 들어온 뒤의 대화만 보인다. 차단한 사이의 말은 빠진다 */
 export async function listMessages(roomId: string, viewerId: string, before?: number, limit = HISTORY_PAGE): Promise<Page> {
   const rows = await db.all<MessageRow>(
-    `${MESSAGE_SELECT} JOIN room_members me ON me.room_id = m.room_id AND me.user_id = $1
-     WHERE m.room_id = $2 AND m.created_at >= $3 AND m.created_at >= me.joined_at ${before ? 'AND m.id < $5' : ''}
-       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.user_id = $1 AND b.blocked_id = m.sender_id) OR (b.user_id = m.sender_id AND b.blocked_id = $1))
+    `${VISIBLE_SELECT} AND m.room_id = $2 AND m.created_at >= $3 ${before ? 'AND m.id < $5' : ''}
      ORDER BY m.id DESC LIMIT $4`,
     ...[viewerId, roomId, Date.now() - TTL_MS, limit + 1, ...(before ? [before] : [])],
   );
   const more = rows.length > limit;
-  return { messages: await withReactions(db, rows.slice(0, limit).reverse().map(toMessage)), more };
+  return { messages: await withReactions(db, rows.slice(0, limit).reverse().map((r) => toMessage(r))), more };
 }
 
 /** 신고에 붙일 최근 대화 */
@@ -555,12 +641,22 @@ export const latestMessages = async (roomId: string, limit: number, senderId?: s
     )
   )
     .reverse()
-    .map(toMessage);
+    .map((r) => toMessage(r));
 
-export async function getMessage(id: number): Promise<Message | null> {
-  const r = await db.get<MessageRow>(`${MESSAGE_SELECT} WHERE m.id = $1`, id);
-  return r ? (await withReactions(db, [toMessage(r)]))[0] : null;
+/** 이 사람이 볼 수 있는 글일 때만 돌려준다. 번호는 차례대로 올라 짐작할 수 있으므로 번호로 찾는 길은 모두 이것을 거친다 */
+export async function getMessageFor(viewerId: string, id: number): Promise<Message | null> {
+  const r = await db.get<MessageRow>(`${VISIBLE_SELECT} AND m.id = $2 AND m.created_at >= $3`, viewerId, id, Date.now() - TTL_MS);
+  return r ? toMessage(r) : null;
 }
+
+/** 그 글을 볼 수 있는, 그 방의 사람들 */
+export const viewersOf = async (messageId: number) =>
+  (
+    await db.all<{ user_id: string }>(
+      `SELECT me.user_id FROM messages m JOIN room_members me ON me.room_id = m.room_id WHERE m.id = $1 AND m.created_at >= me.joined_at AND ${notBlocked('me.user_id', 'm.sender_id')}`,
+      messageId,
+    )
+  ).map((r) => r.user_id);
 
 export interface NewMessage {
   kind: MessageKind;
@@ -582,15 +678,15 @@ export function addMessage(roomId: string, senderId: string, m: NewMessage): Pro
   const spoke = m.kind === 'call' || m.kind === 'system' ? 0 : 1;
   return tx(async (c) => {
     const row = await c.get<{ id: number }>(
-      `INSERT INTO messages (room_id, sender_id, kind, body, created_at, client_id, reply_to, sec) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO messages (room_id, sender_id, kind, body, file_key, created_at, client_id, reply_to, sec) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        ON CONFLICT DO NOTHING RETURNING id`,
-      roomId, senderId, m.kind, m.body, now, m.clientId ?? null, m.replyTo ?? null, m.sec ?? null,
+      roomId, senderId, m.kind, keys.seal(m.body, bodyAad(roomId, senderId)), isFile(m.kind) ? keys.hmac('file', m.body) : null, now, m.clientId ?? null, m.replyTo ?? null, m.sec ?? null,
     );
     if (!row) return null;
     await c.run('UPDATE rooms SET last_activity_at = $1 WHERE id = $2', now, roomId);
     await c.run(`UPDATE room_members SET read_at = $1${spoke ? ', spoke = 1' : ''} WHERE room_id = $2 AND user_id = $3`, now, roomId, senderId);
     if (m.replyTo) return toMessage((await c.get<MessageRow>(`${MESSAGE_SELECT} WHERE m.id = $1`, row.id))!);
-    return toMessage({ id: row.id, room_id: roomId, sender_id: senderId, kind: m.kind, body: m.body, created_at: now, client_id: m.clientId ?? null, reply_to: null, sec: m.sec ?? null });
+    return toMessage({ id: row.id, room_id: roomId, sender_id: senderId, kind: m.kind, body: '', created_at: now, client_id: m.clientId ?? null, reply_to: null, sec: m.sec ?? null }, m.body);
   });
 }
 
@@ -601,7 +697,7 @@ export const eraseMessage = (id: number, senderId: string): Promise<Message | nu
   tx(async (c) => {
     const row = await c.get<MessageRow>("SELECT * FROM messages WHERE id = $1 AND sender_id = $2 AND kind IN ('text', 'image', 'voice')", id, senderId);
     if (!row) return null;
-    await c.run("UPDATE messages SET kind = 'deleted', body = '', sec = NULL, reply_to = NULL WHERE id = $1", id);
+    await c.run("UPDATE messages SET kind = 'deleted', body = '', file_key = NULL, sec = NULL, reply_to = NULL WHERE id = $1", id);
     await c.run('DELETE FROM reactions WHERE message_id = $1', id);
     return toMessage(row);
   });
@@ -632,12 +728,12 @@ export const setMuted = (roomId: string, userId: string, muted: boolean) =>
 export const totalUnread = (userId: string) =>
   count(
     `SELECT COUNT(*) AS c FROM room_members me JOIN messages x ON x.room_id = me.room_id
-     WHERE me.user_id = $1 AND me.muted = 0 AND x.sender_id <> $1 AND x.created_at > me.read_at AND ${COUNTED}`,
+     WHERE me.user_id = $1 AND me.muted = 0 AND x.sender_id <> $1 AND x.created_at > me.read_at AND ${COUNTED} AND ${notBlocked('$1', 'x.sender_id')}`,
     userId,
   );
 
 const filesIn = async (c: Conn, roomId: string) =>
-  (await c.all<{ body: string }>("SELECT body FROM messages WHERE room_id = $1 AND kind IN ('image', 'voice')", roomId)).map((r) => r.body);
+  filesOf(await c.all<BodyRow>('SELECT room_id, sender_id, kind, body FROM messages WHERE room_id = $1 AND file_key IS NOT NULL', roomId));
 
 /** 방을 통째로 지우고, 함께 지울 파일 주소를 돌려준다 */
 export const deleteRoom = (roomId: string): Promise<string[]> =>
@@ -651,8 +747,8 @@ export const deleteRoom = (roomId: string): Promise<string[]> =>
 export const canOpenFile = (url: string, userId: string) =>
   has(
     `SELECT 1 AS x FROM messages m JOIN room_members me ON me.room_id = m.room_id AND me.user_id = $2
-     WHERE m.body = $1 AND m.kind IN ('image', 'voice') AND m.created_at >= me.joined_at`,
-    url, userId,
+     WHERE m.file_key = $1 AND m.created_at >= me.joined_at`,
+    keys.hmac('file', url), userId,
   );
 
 export interface Purged {
@@ -664,7 +760,7 @@ export interface Purged {
 export const purgeExpired = (): Promise<Purged> =>
   tx(async (c) => {
     const cutoff = Date.now() - TTL_MS;
-    const files = (await c.all<{ body: string }>("SELECT body FROM messages WHERE created_at < $1 AND kind IN ('image', 'voice')", cutoff)).map((r) => r.body);
+    const files = filesOf(await c.all<BodyRow>('SELECT room_id, sender_id, kind, body FROM messages WHERE created_at < $1 AND file_key IS NOT NULL', cutoff));
     await c.run('DELETE FROM messages WHERE created_at < $1', cutoff);
     const rows = await c.all<{ id: string; user_id: string | null }>(
       'SELECT r.id, m.user_id FROM rooms r LEFT JOIN room_members m ON m.room_id = r.id WHERE r.last_activity_at < $1',
@@ -824,7 +920,44 @@ export const block = (me: string, target: string): Promise<{ roomId: string | nu
 
 export const unblock = (me: string, target: string) => db.run('DELETE FROM blocks WHERE user_id = $1 AND blocked_id = $2', me, target);
 
-/** 접속 상태나 프로필 변경을 알려 줄 상대: 지금 접속해 있는 친구와 대화방 상대 */
+// 접속 여부를 알아도 되는 사이: 친구이거나, 상대가 나에게 한 번이라도 말했거나, 상대가 위치를 모두에게 공개한 경우.
+// 대화방은 혼자서도 열 수 있으므로 "대화방이 있다"는 것만으로는 아는 사이가 아니다.
+
+/** $1 의 접속 여부를 알려 줄, 지금 접속해 있는 사람들 */
+export const listWatchers = async (userId: string) =>
+  (
+    await db.all<{ id: string }>(
+      `SELECT DISTINCT o.user_id AS id FROM online o WHERE o.user_id IN (
+         SELECT friend_id FROM friends WHERE user_id = $1
+         UNION SELECT y.user_id FROM room_members x JOIN rooms r ON r.id = x.room_id AND r.kind = 'direct' JOIN users u ON u.id = x.user_id
+           JOIN room_members y ON y.room_id = x.room_id AND y.user_id <> $1 WHERE x.user_id = $1 AND (x.spoke = 1 OR u.visibility = 'all'))`,
+      userId,
+    )
+  ).map((r) => r.id);
+
+/** 지금 접속해 있는 사람 가운데 $1 이 그것을 알아도 되는 사람들 */
+export const listOnlineFor = async (userId: string) =>
+  (
+    await db.all<{ id: string }>(
+      `SELECT DISTINCT o.user_id AS id FROM online o WHERE o.user_id IN (
+         SELECT friend_id FROM friends WHERE user_id = $1
+         UNION SELECT y.user_id FROM room_members x JOIN rooms r ON r.id = x.room_id AND r.kind = 'direct'
+           JOIN room_members y ON y.room_id = x.room_id AND y.user_id <> $1 JOIN users u ON u.id = y.user_id
+           WHERE x.user_id = $1 AND (y.spoke = 1 OR u.visibility = 'all'))`,
+      userId,
+    )
+  ).map((r) => r.id);
+
+export const mayKnowOnline = async (viewer: string, target: string) =>
+  viewer === target ||
+  (await has(
+    `SELECT 1 AS x FROM users u WHERE u.id = $2 AND (u.visibility = 'all'
+       OR EXISTS (SELECT 1 FROM friends f WHERE f.user_id = $1 AND f.friend_id = $2)
+       OR EXISTS (SELECT 1 FROM rooms r JOIN room_members y ON y.room_id = r.id AND y.user_id = $2 AND y.spoke = 1 WHERE r.pair_key = $3))`,
+    viewer, target, pairKey(viewer, target),
+  ));
+
+/** 프로필이 바뀌었을 때 알려 줄 상대: 지금 접속해 있는 친구와 대화방 상대 */
 export const listOnlinePeerIds = async (userId: string) =>
   (
     await db.all<{ id: string }>(
@@ -949,6 +1082,13 @@ export interface CodeRow {
   tries: number;
 }
 
+interface TicketRow {
+  phone_hash: string;
+  phone_tail: string;
+  expires_at: number;
+  user_id: string | null;
+}
+
 const recentSends = (key: string, windowMs: number) => count('SELECT COUNT(*) AS c FROM auth_sends WHERE key = $1 AND at > $2', key, Date.now() - windowMs);
 const markSend = (key: string) => db.run('INSERT INTO auth_sends (key, at) VALUES ($1, $2)', key, Date.now());
 
@@ -966,13 +1106,16 @@ export const authStore = {
   deleteCode: async (phoneHash: string) => (await db.run('DELETE FROM auth_codes WHERE phone_hash = $1', phoneHash)) === 1,
   /** 정해진 시간 안에 max 번을 넘었으면 true, 아니면 이번 것을 적고 false */
   tooMany: async (key: string, max: number, windowMs: number) => {
-    if ((await recentSends(key, windowMs)) >= max) return true;
-    await markSend(key);
-    return false;
+    // 먼저 적고 센다. 여러 요청이 한꺼번에 와도 한도를 넘지 못한다
+    const at = Date.now();
+    await db.run('INSERT INTO auth_sends (key, at) VALUES ($1, $2)', key, at);
+    if ((await recentSends(key, windowMs)) <= max) return false;
+    await db.run('DELETE FROM auth_sends WHERE key = $1 AND at = $2', key, at);
+    return true;
   },
-  putTicket: (ticketHash: string, phoneHash: string, phoneTail: string, expiresAt: number) =>
-    db.run('INSERT INTO auth_tickets (ticket_hash, phone_hash, phone_tail, expires_at) VALUES ($1, $2, $3, $4)', ticketHash, phoneHash, phoneTail, expiresAt),
-  getTicket: (ticketHash: string) => db.get<{ phone_hash: string; phone_tail: string; expires_at: number }>('SELECT * FROM auth_tickets WHERE ticket_hash = $1', ticketHash),
+  putTicket: (ticketHash: string, phoneHash: string, phoneTail: string, expiresAt: number, userId: string | null) =>
+    db.run('INSERT INTO auth_tickets (ticket_hash, phone_hash, phone_tail, expires_at, user_id) VALUES ($1, $2, $3, $4, $5)', ticketHash, phoneHash, phoneTail, expiresAt, userId),
+  getTicket: (ticketHash: string) => db.get<TicketRow>('SELECT * FROM auth_tickets WHERE ticket_hash = $1', ticketHash),
   deleteTicket: async (ticketHash: string) => (await db.run('DELETE FROM auth_tickets WHERE ticket_hash = $1', ticketHash)) === 1,
   sweep: async () => {
     const now = Date.now();
@@ -1021,28 +1164,52 @@ export interface ReportRow {
 
 const REPORT_COLUMNS = 'id, reporter_id, target_id, reporter_name, target_name, reason, detail, status, action, note, created_at, resolved_at, resolved_by';
 
+// 신고 내용과 붙은 대화도 잠가서 적는다
+const reportAad = (id: string) => `report:${id}`;
+const openReport = <T extends { id: string; detail: string; note: string | null; evidence?: string }>(r: T): T => {
+  const text = (v: string) => keys.open(v, reportAad(r.id)) ?? '';
+  return { ...r, detail: text(r.detail), note: r.note === null ? null : text(r.note), ...(r.evidence === undefined ? {} : { evidence: text(r.evidence) || '[]' }) };
+};
+
 export const reports = {
   add: (r: { id: string; reporterId: string; targetId: string; reporterName: string; targetName: string; reason: string; detail: string; evidence: ReportEvidence[] }) =>
     db.run(
       'INSERT INTO reports (id, reporter_id, target_id, reporter_name, target_name, reason, detail, evidence, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-      r.id, r.reporterId, r.targetId, r.reporterName, r.targetName, r.reason, r.detail, JSON.stringify(r.evidence), Date.now(),
+      r.id, r.reporterId, r.targetId, r.reporterName, r.targetName, r.reason, keys.seal(r.detail, reportAad(r.id)), keys.seal(JSON.stringify(r.evidence), reportAad(r.id)), Date.now(),
     ),
   hasOpen: (reporterId: string, targetId: string) => has("SELECT 1 AS x FROM reports WHERE reporter_id = $1 AND target_id = $2 AND status = 'open'", reporterId, targetId),
   countBy: (reporterId: string, since: number) => count('SELECT COUNT(*) AS c FROM reports WHERE reporter_id = $1 AND created_at > $2', reporterId, since),
-  list: (open: boolean) =>
-    db.all<Omit<ReportRow, 'evidence'>>(
-      open
-        ? `SELECT ${REPORT_COLUMNS} FROM reports WHERE status = 'open' ORDER BY created_at DESC LIMIT 100`
-        : `SELECT ${REPORT_COLUMNS} FROM reports WHERE status <> 'open' ORDER BY resolved_at DESC LIMIT 100`,
-    ),
-  get: (id: string) => db.get<ReportRow>('SELECT * FROM reports WHERE id = $1', id),
+  list: async (open: boolean) =>
+    (
+      await db.all<Omit<ReportRow, 'evidence'>>(
+        open
+          ? `SELECT ${REPORT_COLUMNS} FROM reports WHERE status = 'open' ORDER BY created_at DESC LIMIT 100`
+          : `SELECT ${REPORT_COLUMNS} FROM reports WHERE status <> 'open' ORDER BY resolved_at DESC LIMIT 100`,
+      )
+    ).map((r) => openReport(r)),
+  get: async (id: string) => {
+    const r = await db.get<ReportRow>('SELECT * FROM reports WHERE id = $1', id);
+    return r && openReport(r);
+  },
   resolve: async (id: string, status: 'resolved' | 'dismissed', action: string, note: string, by: string) =>
-    (await db.run("UPDATE reports SET status = $1, action = $2, note = $3, resolved_at = $4, resolved_by = $5 WHERE id = $6 AND status = 'open'", status, action, note, Date.now(), by, id)) === 1,
+    (await db.run("UPDATE reports SET status = $1, action = $2, note = $3, resolved_at = $4, resolved_by = $5 WHERE id = $6 AND status = 'open'", status, action, keys.seal(note, reportAad(id)), Date.now(), by, id)) === 1,
   /** 처리한 지 오래된 신고를 지우고 그 증거 파일의 주소를 돌려준다 */
   purgeOld: async (cutoff: number): Promise<string[]> =>
-    (await db.all<{ evidence: string }>("DELETE FROM reports WHERE status <> 'open' AND resolved_at < $1 RETURNING evidence", cutoff)).flatMap((r) =>
-      parse<ReportEvidence[]>(r.evidence, []).map((e) => e.body).filter((b) => b.startsWith('/uploads/')),
+    (await db.all<{ id: string; evidence: string }>("DELETE FROM reports WHERE status <> 'open' AND resolved_at < $1 RETURNING id, evidence", cutoff)).flatMap((r) =>
+      parse<ReportEvidence[]>(keys.open(r.evidence, reportAad(r.id)), []).map((e) => e.body).filter((b) => b.startsWith('/uploads/')),
     ),
+};
+
+// ───────── 운영자 기록
+
+export const adminLogs = {
+  add: (adminId: string, action: string, target: string) =>
+    db.run('INSERT INTO admin_logs (admin_id, action, target, at) VALUES ($1, $2, $3, $4)', adminId, action, target.slice(0, 80), Date.now()),
+  list: async (): Promise<AdminLog[]> =>
+    (await db.all('SELECT l.*, u.nickname FROM admin_logs l LEFT JOIN users u ON u.id = l.admin_id ORDER BY l.id DESC LIMIT 200')).map((r) => ({
+      id: r.id, admin: r.nickname ?? '탈퇴한 운영자', action: r.action, target: r.target, at: r.at,
+    })),
+  purge: (cutoff: number) => db.run('DELETE FROM admin_logs WHERE at < $1', cutoff),
 };
 
 // ───────── 프로필 사진 검수

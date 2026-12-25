@@ -40,7 +40,9 @@ async function openMedia(kind: CallKind): Promise<MediaStream> {
 }
 
 function createPeer(callId: string) {
-  pc = new RTCPeerConnection({ iceServers: useStore.getState().iceServers as RTCIceServer[] });
+  const { iceServers, relayOnly } = useStore.getState();
+  // 중계 서버가 있으면 늘 그리로 잇는다. 곧바로 이으면 통화 상대가 내 인터넷 주소를 알 수 있다
+  pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[], ...(relayOnly ? { iceTransportPolicy: 'relay' } : {}) });
   remoteStream = new MediaStream();
   pendingIce = [];
   for (const track of localStream?.getTracks() ?? []) pc.addTrack(track, localStream!);

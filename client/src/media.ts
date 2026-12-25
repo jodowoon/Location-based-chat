@@ -1,7 +1,6 @@
-// 대화 속 사진과 음성. 로그인한 사람만 받을 수 있으므로 주소를 그대로 쓰지 않고, 열쇠와 함께 받아 와 이 기기 안의 주소로 바꿔 보여 준다.
+// 대화 속 사진과 음성. 로그인한 사람만 받을 수 있으므로 주소를 그대로 쓰지 않고, 받아 와서 이 기기 안의 주소로 바꿔 보여 준다.
 import { useEffect, useState } from 'react';
 import type { Message } from '../../shared/types';
-import { useStore } from './store';
 
 const loading = new Map<string, Promise<string>>();
 const ready = new Map<string, string>();
@@ -13,7 +12,7 @@ export function mediaUrl(url: string): Promise<string> {
   if (!isPrivate(url)) return Promise.resolve(url);
   let job = loading.get(url);
   if (!job) {
-    job = fetch(url, { headers: { Authorization: `Bearer ${useStore.getState().token}` } })
+    job = fetch(url)
       .then((res) => {
         if (!res.ok) throw new Error(res.status === 404 ? '사라진 파일이에요' : '파일을 불러오지 못했어요');
         return res.blob();

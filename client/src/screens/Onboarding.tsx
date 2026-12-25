@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { NICKNAME_MAX } from '../../../shared/types';
+import { NICKNAME_MAX, PIN_LENGTH } from '../../../shared/types';
 import Consent, { type ConsentValue } from '../components/Consent';
-import { requestCode, signUp, verifyCode, type CodeSent } from '../actions';
-import { toast } from '../store';
-import { chars } from '../util';
+import { askPinReset, enterPin, requestCode, signUp, verifyCode, type CodeSent } from '../actions';
+import { confirmDialog, toast } from '../store';
+import { chars, fmtDateTime } from '../util';
 
-type Step = 'phone' | 'code' | 'agree' | 'nickname';
+type Step = 'phone' | 'code' | 'pin' | 'agree' | 'nickname';
 
 /** 숫자만 남겨 010-1234-5678 꼴로 */
 function formatPhone(raw: string): string {
@@ -23,6 +23,9 @@ export default function Onboarding() {
   const [code, setCode] = useState('');
   const [nickname, setNickname] = useState('');
   const [ticket, setTicket] = useState('');
+  const [pin, setPin] = useState('');
+  /** 2단계 비밀번호를 초기화해 달라고 했다면 풀리는 시각 */
+  const [resetAt, setResetAt] = useState<number | null>(null);
   const [consent, setConsent] = useState<ConsentValue>({ ready: false, birthDate: null });
   const [sent, setSent] = useState<(CodeSent & { at: number }) | null>(null);
   const [busy, setBusy] = useState(false);
@@ -30,6 +33,7 @@ export default function Onboarding() {
   const [now, setNow] = useState(Date.now());
   const codeRef = useRef<HTMLInputElement>(null);
   const nickRef = useRef<HTMLInputElement>(null);
+  const pinRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (step !== 'code') return;
@@ -39,6 +43,7 @@ export default function Onboarding() {
 
   useEffect(() => {
     if (step === 'code') codeRef.current?.focus();
+    if (step === 'pin') pinRef.current?.focus();
     if (step === 'nickname') nickRef.current?.focus();
   }, [step]);
 
@@ -69,22 +74,58 @@ export default function Onboarding() {
       setCode('');
       return setError(res.error);
     }
-    if ('ticket' in res) {
+    if ('pinTicket' in res) {
+      setTicket(res.pinTicket);
+      setResetAt(res.resetAt);
+      setPin('');
+      setStep('pin');
+    } else if ('ticket' in res) {
       setTicket(res.ticket);
       setStep('agree');
     } else toast('다시 오셨네요. 반가워요');
   };
 
+  const checkPin = async (value: string) => {
+    if (busy || value.length !== PIN_LENGTH) return;
+    setBusy(true);
+    setError(null);
+    const res = await enterPin(ticket, value);
+    setBusy(false);
+    if ('error' in res) {
+      setPin('');
+      return setError(res.error);
+    }
+    toast('다시 오셨네요. 반가워요');
+  };
+
+  const forgotPin = () =>
+    confirmDialog({
+      title: '2단계 비밀번호를 초기화할까요?',
+      body: '번호를 훔친 사람이 바로 들어오지 못하게, 7일이 지난 뒤에 비밀번호 없이 들어올 수 있어요. 지금 로그인해 둔 다른 기기가 있으면 그쪽에 알려요.',
+      confirmLabel: '초기화 신청',
+      onConfirm: async () => {
+        const res = await askPinReset(ticket);
+        if ('error' in res) setError(res.error);
+        else setResetAt(res.resetAt);
+      },
+    });
+
   const finish = async () => {
     const name = nickname.trim();
     if (busy || !name) return;
     setBusy(true);
-    const err = await signUp(ticket, name, consent.birthDate ?? '');
-    if (err) {
-      setError(err.error);
+    const res = await signUp(ticket, name, consent.birthDate ?? '');
+    if ('error' in res) {
+      setError(res.error);
       setBusy(false);
       // 가입할 수 없는 번호로 확인됐다 → 처음으로
-      if (err.code === 'underage') setStep('phone');
+      if (res.code === 'underage') setStep('phone');
+    } else if ('pinTicket' in res) {
+      // 그 사이에 다른 기기에서 먼저 가입했다
+      setTicket(res.pinTicket);
+      setResetAt(res.resetAt);
+      setBusy(false);
+      setStep('pin');
     }
   };
 
@@ -178,6 +219,53 @@ export default function Onboarding() {
             <button disabled={resendIn > 0 || busy} onClick={sendCode}>
               {resendIn > 0 ? `${resendIn}초 뒤 다시 받기` : '인증번호 다시 받기'}
             </button>
+            <button
+              onClick={() => {
+                setStep('phone');
+                setError(null);
+              }}
+            >
+              번호 바꾸기
+            </button>
+          </div>
+        </>
+      )}
+
+      {step === 'pin' && (
+        <>
+          <h2>2단계 비밀번호를 입력해 주세요</h2>
+          <p className="lead small">이 번호에 정해 둔 숫자 {PIN_LENGTH}자리예요.</p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              checkPin(pin);
+            }}
+          >
+            <label htmlFor="pin">2단계 비밀번호</label>
+            <input
+              id="pin"
+              ref={pinRef}
+              className="code"
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              maxLength={PIN_LENGTH}
+              value={pin}
+              onChange={(e) => {
+                const v = e.target.value.replace(/\D/g, '').slice(0, PIN_LENGTH);
+                setPin(v);
+                setError(null);
+                if (v.length === PIN_LENGTH) checkPin(v);
+              }}
+            />
+            {error && <p className="form-error">{error}</p>}
+            {resetAt && <p className="dev-note">{fmtDateTime(resetAt)}부터는 비밀번호 없이 휴대폰 인증만으로 들어올 수 있어요.</p>}
+            <button className="btn light wide" disabled={pin.length !== PIN_LENGTH || busy}>
+              {busy ? '확인하는 중' : '들어가기'}
+            </button>
+          </form>
+          <div className="onboarding-links">
+            {!resetAt && <button onClick={forgotPin}>비밀번호를 잊었어요</button>}
             <button
               onClick={() => {
                 setStep('phone');

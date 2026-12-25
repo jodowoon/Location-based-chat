@@ -3,7 +3,7 @@ import { BIO_MAX, NICKNAME_MAX, STATUS_MAX, TAGS_MAX, type NotifyPrefs } from '.
 import { TagPicker } from '../components/Tags';
 import { VisibilityPicker } from '../components/Visibility';
 import { deleteAccount, logout, unblockUser, updateProfile } from '../actions';
-import { disablePush, enablePush } from '../push';
+import { disablePush, enablePush, isIos } from '../push';
 import Avatar from '../components/Avatar';
 import { IconCamera, IconChevron, IconShield } from '../icons';
 import { LEGAL_TITLES, type LegalDocId } from '../legalIndex';
@@ -145,7 +145,17 @@ export default function SettingsScreen() {
             <small>
               {pushState === 'needs-install'
                 ? '아이폰에서는 공유 → "홈 화면에 추가"로 설치한 뒤에 켤 수 있어요.'
-                : pushState === 'unsupported'
+                : pushState === 'needs-cert' ? (
+                  isIos ? (
+                    <>
+                      이 기기가 아직 곁의 인증서를 믿지 않아요. Safari 에서 <b className="address">{location.host}/install</b> 을 열어 안내대로 설치한 뒤 다시 와 주세요.
+                    </>
+                  ) : (
+                    <>
+                      이 기기가 아직 곁의 인증서를 믿지 않아요. <a href="/install">설치 방법 보기</a>
+                    </>
+                  )
+                ) : pushState === 'unsupported'
                   ? '이 브라우저(또는 이 주소)에서는 알림을 쓸 수 없어요.'
                   : pushState === 'denied'
                     ? '브라우저에서 알림이 막혀 있어요. 브라우저 설정에서 허용해 주세요.'
@@ -156,7 +166,7 @@ export default function SettingsScreen() {
             type="checkbox"
             role="switch"
             checked={pushState === 'on'}
-            disabled={pushBusy || pushState === 'unsupported' || pushState === 'denied'}
+            disabled={pushBusy || pushState === 'unsupported' || pushState === 'needs-cert' || pushState === 'denied'}
             onChange={async (e) => {
               setPushBusy(true);
               await (e.target.checked ? enablePush() : disablePush());
@@ -257,6 +267,14 @@ export default function SettingsScreen() {
           </button>
         ))}
       </section>
+
+      <button className="card nav-row devices-entry" onClick={() => openSheet('pin')}>
+        <span>
+          <b>2단계 비밀번호</b>
+          <small>{me.hasPin ? '켜져 있어요. 새 기기에서 로그인할 때 한 번 더 물어요' : '문자 인증이 뚫려도 계정을 지킬 수 있게 숫자 6자리를 정해 주세요'}</small>
+        </span>
+        <IconChevron size={20} />
+      </button>
 
       <button className="card nav-row devices-entry" onClick={() => openSheet('devices')}>
         <span>

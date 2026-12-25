@@ -90,4 +90,21 @@ export async function join(page, phone, nickname) {
   await page.waitForSelector('.map .me-dot', { timeout: 15000 });
 }
 
+/** 그 사람의 로그인 열쇠. 화면 코드는 읽을 수 없는 쿠키라 브라우저 바깥에서 꺼낸다 */
+export const tokenOf = async (page) => (await page.context().cookies()).find((k) => k.name.endsWith('gyeot'))?.value;
+
+export const PIN = '482913';
+/** 운영자 화면은 2단계 비밀번호를 정해야 열린다 */
+export async function openAdmin(page, server) {
+  await page.locator('.admin-entry').tap();
+  await page.locator('.admin-gate .btn').tap();
+  await page.locator('.sheet .pin-input').nth(0).fill(PIN);
+  await page.locator('.sheet .pin-input').nth(1).fill(PIN);
+  const tool = spawnSync(node, ['--import', 'tsx', 'server/tools/admin.ts', 'code'], { cwd: ROOT, env: server.env, encoding: 'utf8' });
+  await page.locator('.sheet .setup-code').fill(/\d{8}/.exec(tool.stdout)[0]);
+  await page.screenshot({ path: path.join(SHOTS, '47-운영자-비밀번호.png') });
+  await page.locator('.sheet .btn.primary').tap();
+  await page.waitForSelector('.admin-tabs', { timeout: 8000 });
+}
+
 export const cleanup = () => fs.rmSync(TMP, { recursive: true, force: true });

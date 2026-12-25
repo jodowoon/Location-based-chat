@@ -1,15 +1,19 @@
-// 백업. 서버가 돌아가는 중에도 안전하게 DB 를 통째로 복사하고, 잃으면 안 되는 열쇠와 프로필 사진을 함께 챙긴다.
-//   data/backups/2026-12-25T04-00/  app.db(또는 db.jsonl.gz), secret.key, vapid.json   (날짜별, BACKUP_KEEP 개만 남김)
+// 백업. 서버가 돌아가는 중에도 안전하게 계정·친구·신고 같은 오래 남는 자료를 복사하고, 프로필 사진을 함께 챙긴다.
+//   data/backups/2026-12-25T04-00/  app.db(또는 db.jsonl.gz)   (날짜별, BACKUP_KEEP 개만 남김)
 //   data/backups/uploads/           프로필 사진 (늘 최신 상태로 맞춤)
-// 대화 사진과 음성은 24시간 뒤 지워지는 것이라 백업하지 않는다.
 //
-// BACKUP_S3_* 와 BACKUP_PASSPHRASE 를 주면 이것을 암호로 잠근 파일 하나로 묶어 서버 밖 저장소에도 올린다.
+// 대화는 넣지 않는다 — 24시간 뒤 지운다고 약속한 것이 백업에 며칠씩 남으면 안 된다.
+// 열쇠(secret.key)도 넣지 않는다 — 잠긴 자료와 열쇠가 한 폴더에 있으면 잠근 뜻이 없다. 열쇠는 처음 한 번 따로 안전한 곳에 적어 둔다.
+//
+// BACKUP_S3_* 와 BACKUP_PASSPHRASE 를 주면 이것을 암호로 잠근 파일 하나로 묶어 서버 밖 저장소에도 올린다. 이때는 묶음 전체가
+// 암호로 잠기므로 열쇠도 함께 담아, 이 서버를 통째로 잃어도 그 파일과 암호만으로 되살릴 수 있다.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import Database from 'better-sqlite3';
 import { pipeline } from 'node:stream/promises';
-import { BACKUP_DIR, BACKUP_KEEP, BACKUP_PASSPHRASE, BACKUP_REMOTE_KEEP, BACKUP_S3, DATA_DIR, NODE_NAME, UPLOAD_DIR, UPLOAD_S3 } from './config';
+import { BACKUP_DIR, BACKUP_KEEP, BACKUP_PASSPHRASE, BACKUP_REMOTE_KEEP, BACKUP_S3, KEY_DIR, NODE_NAME, UPLOAD_DIR, UPLOAD_S3 } from './config';
 import { db } from './db';
 import { exportTo } from './dump';
 import { openS3 } from './s3';
@@ -25,11 +29,12 @@ export async function runBackup(): Promise<BackupResult> {
   const stamp = new Date().toISOString().slice(0, 16).replace(':', '-');
   const dir = path.join(BACKUP_DIR, stamp);
   await fs.promises.mkdir(dir, { recursive: true });
-  if (db.dialect === 'sqlite') await (db as SqliteDriver).raw.backup(path.join(dir, 'app.db'));
-  else await exportTo(db, path.join(dir, 'db.jsonl.gz'));
-  for (const name of ['secret.key', 'vapid.json']) {
-    await fs.promises.copyFile(path.join(DATA_DIR, name), path.join(dir, name)).catch(() => undefined);
-  }
+  if (db.dialect === 'sqlite') {
+    const part = path.join(dir, 'app.db.part');
+    await (db as SqliteDriver).raw.backup(part);
+    dropChats(part);
+    await fs.promises.rename(part, path.join(dir, 'app.db'));
+  } else await exportTo(db, path.join(dir, 'db.jsonl.gz'), { chats: false });
 
   // 프로필 사진: 새로 생긴 것만 복사하고, 없어진 것은 지운다 (사진을 이미 밖의 저장소에 두고 있으면 그쪽에 맡긴다)
   const mirror = path.join(BACKUP_DIR, 'uploads');
@@ -55,6 +60,15 @@ export async function runBackup(): Promise<BackupResult> {
   return { dir, remote: await sendOut(stamp) };
 }
 
+/** 복사본에서 대화와 잠깐 쓰는 것(인증번호, 접속 상태)을 지우고, 지운 자리에도 남지 않게 새로 쓴다 */
+function dropChats(file: string): void {
+  const copy = new Database(file);
+  copy.pragma('journal_mode = DELETE');
+  copy.pragma('foreign_keys = ON');
+  copy.exec('DELETE FROM rooms; DELETE FROM online; DELETE FROM calls; DELETE FROM auth_codes; DELETE FROM auth_sends; DELETE FROM auth_tickets; VACUUM;');
+  copy.close();
+}
+
 // ───────── 서버 밖으로
 
 const MAGIC = Buffer.from('GYEOTBK1');
@@ -66,8 +80,11 @@ async function sendOut(stamp: string): Promise<string | null> {
   if (!BACKUP_S3) return null;
   if (!BACKUP_PASSPHRASE) throw new Error('BACKUP_PASSPHRASE 가 비어 있어 백업을 서버 밖으로 보내지 않았습니다 (이 서버에는 저장됨)');
   const file = path.join(BACKUP_DIR, `.sending-${process.pid}`);
+  const keys = path.join(BACKUP_DIR, 'keys');
   try {
-    await seal(BACKUP_DIR, [stamp, 'uploads'], file, BACKUP_PASSPHRASE);
+    await fs.promises.mkdir(keys, { recursive: true });
+    for (const name of ['secret.key', 'vapid.json']) await fs.promises.copyFile(path.join(KEY_DIR, name), path.join(keys, name)).catch(() => undefined);
+    await seal(BACKUP_DIR, [stamp, 'uploads', 'keys'], file, BACKUP_PASSPHRASE);
     const s3 = openS3(BACKUP_S3);
     const key = `${REMOTE_PREFIX}${stamp}.tar.gz.enc`;
     await s3.put(key, await fs.openAsBlob(file));
@@ -78,6 +95,7 @@ async function sendOut(stamp: string): Promise<string | null> {
     return key;
   } finally {
     await fs.promises.rm(file, { force: true });
+    await fs.promises.rm(keys, { recursive: true, force: true });
   }
 }
 

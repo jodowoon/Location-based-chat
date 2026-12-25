@@ -1,12 +1,12 @@
 // 정해진 시간마다 하는 일: 24시간 규칙, 오래된 기록 정리, 끊긴 통화 정리, 상태 보고.
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { CALL_GRACE_MS, LOCATION_LOG_KEEP_MS, PURGE_INTERVAL_MS, REPORT_KEEP_MS, WORKER_SLOT } from '../config';
+import { ADMIN_LOG_KEEP_MS, CALL_GRACE_MS, LOCATION_LOG_KEEP_MS, PURGE_INTERVAL_MS, REPORT_KEEP_MS, WORKER_SLOT } from '../config';
 import * as auth from '../auth';
 import * as db from '../db';
 import * as moderation from '../moderation';
 import * as storage from '../storage';
 import { sweepCalls } from './features/calls';
-import { counters, emitTo, io } from './io';
+import { counters, emitTo, io, kickSessions, type S } from './io';
 
 const ERROR_KEEP_MS = 30 * 86_400_000;
 
@@ -38,8 +38,19 @@ async function housekeeping() {
   await auth.sweep();
   await db.sessions.purge();
   await db.locLog.purge(Date.now() - LOCATION_LOG_KEEP_MS);
+  await db.adminLogs.purge(Date.now() - ADMIN_LOG_KEEP_MS);
   await db.clientErrors.purge(Date.now() - ERROR_KEEP_MS);
   storage.removeAll(await db.reports.purgeOld(Date.now() - REPORT_KEEP_MS));
+}
+
+/** 서버에서 직접 로그아웃시킨 기기(npm run admin -- unlock)처럼, 로그인이 사라졌는데 이어져 있는 연결을 끊는다 */
+async function dropDead() {
+  const ids = [...new Set([...(io.sockets.sockets.values() as IterableIterator<S>)].map((s) => s.data.sessionId))];
+  for (let i = 0; i < ids.length; i += 500) {
+    const part = ids.slice(i, i + 500);
+    const alive = new Set(await db.sessions.alive(part));
+    kickSessions(part.filter((id) => !alive.has(id)));
+  }
 }
 
 const startedAt = Date.now();
@@ -70,6 +81,7 @@ export function startJobs() {
     every('housekeeping', 10 * 60_000, housekeeping, true);
   }
   every('calls', Math.min(5_000, CALL_GRACE_MS / 2), sweepCalls);
+  every('sessions', 60_000, dropDead);
   every('words', 60_000, moderation.reload);
   every('stats', 5_000, reportStats);
 }

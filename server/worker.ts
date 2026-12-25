@@ -6,12 +6,12 @@
 //   app/features/      기능마다 한 파일 (대화, 단체방, 친구, 프로필, 통화, 운영자)
 //   app/map.ts         지도와 주변 목록, 위치 공개 범위
 //   app/jobs.ts        정해진 시간마다 하는 일
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import path from 'node:path';
-import { DATA_DIR, HTTPS_PORT, PORT, WORKER_SLOT } from './config';
+import { HTTPS_PORT, PORT, WORKER_SLOT } from './config';
+import { serverPair } from './cert';
 import * as db from './db';
+import { setHttpsPort } from './app/guard';
 import { app } from './app/http';
 import { announceGone } from './app/connection';
 import { onSocketGone } from './app/features/calls';
@@ -33,7 +33,10 @@ process.on('message', async (m: { t?: string; users?: string[]; sockets?: string
       console.error('[worker-gone]', e);
     }
   } else if (m?.t === 'resync') io.serverSideEmit('presence:hello');
-  else if (m?.t === 'shutdown') shutdown();
+  else if (m?.t === 'cert') {
+    const pair = serverPair();
+    if (pair) httpsServer?.setSecureContext({ ...pair, minVersion: 'TLSv1.2' });
+  } else if (m?.t === 'shutdown') shutdown();
 });
 
 const servers: (http.Server | https.Server)[] = [];
@@ -45,24 +48,24 @@ const ready = () => {
   process.send?.({ t: 'ready', slot: WORKER_SLOT });
 };
 
-const httpServer = http.createServer(app);
+// 느리게 조금씩 보내며 연결만 차지하는 것을 오래 기다려 주지 않는다
+const patience = { headersTimeout: 15_000, requestTimeout: 30_000, keepAliveTimeout: 65_000 };
+const httpServer = http.createServer(patience, app);
 io.attach(httpServer);
 servers.push(httpServer);
 httpServer.listen(PORT, ready);
 
-// 휴대폰은 보안 연결(HTTPS)에서만 위치·마이크·카메라를 허락한다. 같은 와이파이의 휴대폰으로 시험할 수 있게
-// 주 프로세스가 만들어 둔 자체 서명 인증서로 HTTPS 도 함께 연다. (운영에서는 앞단의 Caddy 가 정식 인증서를 맡는다)
-if (HTTPS_PORT) {
-  try {
-    const { key, cert } = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'dev-cert.json'), 'utf8'));
-    const httpsServer = https.createServer({ key, cert }, app);
-    io.attach(httpsServer);
-    servers.push(httpsServer);
-    pendingListen++;
-    httpsServer.listen(HTTPS_PORT, ready);
-  } catch {
-    /* 인증서가 없으면 HTTP 만 연다 */
-  }
+// 휴대폰은 보안 연결(HTTPS)에서만 위치·마이크·카메라·알림을 허락한다. 같은 와이파이의 휴대폰에서 쓸 수 있게
+// 주 프로세스가 발급해 둔 인증서(cert.ts)로 HTTPS 도 함께 연다. (운영에서는 앞단의 Caddy 가 정식 인증서를 맡는다)
+let httpsServer: https.Server | null = null;
+const pair = HTTPS_PORT ? serverPair() : null;
+if (pair) {
+  httpsServer = https.createServer({ ...pair, ...patience, minVersion: 'TLSv1.2' }, app);
+  io.attach(httpsServer);
+  servers.push(httpsServer);
+  pendingListen++;
+  setHttpsPort(HTTPS_PORT);
+  httpsServer.listen(HTTPS_PORT, ready);
 }
 
 let closing = false;

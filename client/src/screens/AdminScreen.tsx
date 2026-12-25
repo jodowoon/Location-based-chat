@@ -2,9 +2,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   FOREVER,
+  PIN_LENGTH,
   REPORT_REASONS,
   type AdminAction,
   type AdminError,
+  type AdminLog,
   type AdminPhoto,
   type AdminReport,
   type AdminStats,
@@ -15,10 +17,11 @@ import { VoiceBubble } from '../components/Voice';
 import { useMedia } from '../media';
 import { IconBack } from '../icons';
 import { ask } from '../socket';
-import { confirmDialog, openAdmin, openPhoto, toast } from '../store';
+import { PinInput } from '../components/PinSheet';
+import { confirmDialog, openAdmin, openPhoto, openSheet, toast, useStore } from '../store';
 import { callText, fmtDate, fmtDateTime, parseCall } from '../util';
 
-type Tab = 'stats' | 'reports' | 'photos' | 'users' | 'words' | 'errors';
+type Tab = 'stats' | 'reports' | 'photos' | 'users' | 'words' | 'errors' | 'logs';
 const TABS: [Tab, string][] = [
   ['stats', '현황'],
   ['reports', '신고'],
@@ -26,6 +29,7 @@ const TABS: [Tab, string][] = [
   ['users', '사용자'],
   ['words', '금지어'],
   ['errors', '오류'],
+  ['logs', '기록'],
 ];
 
 const fail = (e: unknown) => toast((e as Error).message, 'error');
@@ -45,15 +49,26 @@ const suspendText = (u: AdminUser) =>
 export default function AdminScreen() {
   const [tab, setTab] = useState<Tab>('stats');
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const hasPin = useStore((s) => !!s.me?.hasPin);
+  /** 남의 대화를 열어 볼 수 있는 자리라 2단계 비밀번호를 확인한 뒤에 연다 */
+  const [locked, setLocked] = useState(false);
 
   const loadStats = useCallback(() => {
-    ask<{ stats: AdminStats }>('admin:stats').then((r) => setStats(r.stats), fail);
+    ask<{ stats: AdminStats }>('admin:stats').then(
+      (r) => (setStats(r.stats), setLocked(false)),
+      (e: Error & { code?: string }) => (e.code === 'pin_needed' || e.code === 'pin_unset' ? setLocked(true) : fail(e)),
+    );
   }, []);
   useEffect(() => {
+    if (locked) return;
     loadStats();
     const t = setInterval(loadStats, 5000);
     return () => clearInterval(t);
-  }, [loadStats]);
+  }, [loadStats, locked]);
+  // 방금 비밀번호를 정했으면 그것으로 확인한 셈이다
+  useEffect(() => {
+    if (hasPin) loadStats();
+  }, [hasPin, loadStats]);
 
   return (
     <section className="admin" role="dialog" aria-modal="true" aria-label="운영자 화면">
@@ -63,6 +78,12 @@ export default function AdminScreen() {
         </button>
         <h2>운영자 화면</h2>
       </header>
+      {locked ? (
+        <div className="admin-body">{hasPin ? <Unlock onDone={() => setLocked(false)} /> : <NeedPin />}</div>
+      ) : !stats ? (
+        <p className="admin-empty">불러오는 중이에요</p>
+      ) : (
+        <>
       <nav className="admin-tabs" role="tablist">
         {TABS.map(([key, label]) => {
           const n = key === 'reports' ? stats?.openReports : key === 'photos' ? stats?.pendingPhotos : key === 'errors' ? stats?.openErrors : 0;
@@ -81,8 +102,75 @@ export default function AdminScreen() {
         {tab === 'users' && <Users />}
         {tab === 'words' && <Words />}
         {tab === 'errors' && <Errors onChange={loadStats} />}
+        {tab === 'logs' && <Logs />}
       </div>
+        </>
+      )}
     </section>
+  );
+}
+
+function NeedPin() {
+  return (
+    <div className="admin-gate">
+      <h3>2단계 비밀번호를 먼저 정해 주세요</h3>
+      <p>운영자 화면에서는 신고된 대화와 사용자 정보를 볼 수 있어요. 운영자 계정이 뚫려도 열리지 않게 비밀번호를 정해야 들어갈 수 있어요.</p>
+      <button className="btn primary wide" onClick={() => openSheet('pin')}>
+        비밀번호 정하기
+      </button>
+    </div>
+  );
+}
+
+function Unlock({ onDone }: { onDone: () => void }) {
+  const [pin, setPin] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      className="admin-gate"
+      onSubmit={(e) => {
+        e.preventDefault();
+        ask('pin:check', { pin }).then(onDone, (err: Error) => (setPin(''), setError(err.message)));
+      }}
+    >
+      <h3>2단계 비밀번호를 확인해 주세요</h3>
+      <p>확인하면 이 기기에서 12시간 동안 열려 있어요.</p>
+      <PinInput label="2단계 비밀번호" value={pin} onChange={setPin} autoFocus />
+      {error && (
+        <p className="field-error" role="alert">
+          {error}
+        </p>
+      )}
+      <button className="btn primary wide" disabled={pin.length !== PIN_LENGTH}>
+        확인
+      </button>
+    </form>
+  );
+}
+
+/** 운영자가 무엇을 열어 보고 처리했는지. 지우거나 고칠 수 없다 */
+function Logs() {
+  const [list, setList] = useState<AdminLog[] | null>(null);
+  useEffect(() => {
+    ask<{ logs: AdminLog[] }>('admin:logs').then((r) => setList(r.logs), fail);
+  }, []);
+  if (!list) return <p className="admin-empty">불러오는 중이에요</p>;
+  if (!list.length) return <p className="admin-empty">아직 남은 기록이 없어요</p>;
+  return (
+    <ul className="rows">
+      {list.map((l) => (
+        <li key={l.id} className="row">
+          <span className="row-main">
+            <b>{l.action}</b>
+            <span className="row-preview">{l.target || l.admin}</span>
+          </span>
+          <span className="row-side">
+            <time>{fmtDateTime(l.at)}</time>
+            <small>{l.admin}</small>
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
 

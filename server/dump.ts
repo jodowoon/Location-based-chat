@@ -13,11 +13,14 @@ const TABLES: [name: string, order: string][] = [
   ['rooms', 'id'], ['room_members', 'room_id, user_id'], ['room_bans', 'room_id, user_id'], ['messages', 'id'], ['reactions', 'message_id, user_id'],
   ['friends', 'user_id, friend_id'], ['friend_requests', 'from_id, to_id'], ['blocks', 'user_id, blocked_id'],
   ['reports', 'id'], ['photo_reviews', 'id'], ['banned_words', 'word'], ['location_logs', 'id'], ['client_errors', 'id'],
+  ['admin_logs', 'id'],
 ];
-const NUMBERED = ['messages', 'photo_reviews', 'location_logs', 'client_errors'];
+const NUMBERED = ['messages', 'photo_reviews', 'location_logs', 'client_errors', 'admin_logs'];
+/** 24시간이면 사라지는 대화. 백업에 넣으면 지운 뒤에도 남게 되므로 옮길 때만 담는다 */
+const CHATS = new Set(['rooms', 'room_members', 'room_bans', 'messages', 'reactions']);
 const PAGE = 2000;
 
-export async function exportTo(db: Driver, file: string): Promise<number> {
+export async function exportTo(db: Driver, file: string, opts: { chats: boolean } = { chats: true }): Promise<number> {
   const gz = createGzip();
   const out = gz.pipe(fs.createWriteStream(file, { mode: 0o600 }));
   gz.write(`${JSON.stringify({ format: 'gyeot-dump', schema: MIGRATIONS.at(-1)!.id })}\n`);
@@ -26,6 +29,7 @@ export async function exportTo(db: Driver, file: string): Promise<number> {
   await db.tx(async (c) => {
     if (db.dialect === 'postgres') await c.run('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
     for (const [t, order] of TABLES) {
+      if (!opts.chats && CHATS.has(t)) continue;
       for (let at = 0; ; at += PAGE) {
         const rows = await c.all(`SELECT * FROM ${t} ORDER BY ${order} LIMIT ${PAGE} OFFSET ${at}`);
         for (const r of rows) if (!gz.write(`${JSON.stringify({ t, r })}\n`)) await once(gz, 'drain');

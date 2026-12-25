@@ -12,10 +12,11 @@ let socket: Socket | null = null;
 
 export const getSocket = () => socket;
 
-export function connectSocket(token: string) {
+/** 누구인지는 브라우저가 함께 보내는 쿠키로 서버가 안다 */
+export function connectSocket() {
   socket?.close();
   // 웹소켓만 쓴다 — 서버가 여러 프로세스로 나뉘어 있어도 연결 하나가 한 프로세스에 그대로 붙는다
-  const s = (socket = io({ auth: { token }, transports: ['websocket'], reconnectionDelayMax: 4000, randomizationFactor: 0.8 }));
+  const s = (socket = io({ transports: ['websocket'], reconnectionDelayMax: 4000, randomizationFactor: 0.8 }));
 
   s.on('connect_error', (err: Error & { data?: { suspended?: Suspended } }) => {
     // 서버가 이 열쇠를 모른다 → 처음 화면으로
@@ -61,7 +62,7 @@ export function connectSocket(token: string) {
     st.resetSession();
     useStore.setState({ suspended: d });
   });
-  s.on('notice', ({ text }: { text: string }) => st.toast(text));
+  s.on('notice', ({ text, security }: { text: string; security?: boolean }) => st.toast(text, 'info', { stay: security }));
 
   s.on('room:upsert', ({ room }: { room: Room }) => st.upsertRoom(room));
 

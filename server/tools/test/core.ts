@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { MapDelta, Room } from '../../../shared/types';
-import { ADMIN_PHONE, AGREE, CONSENT, JPEG, METRICS, NODES, PG, PNG, WORKERS, base, check, connect, file, newPhone, openPushService, post, register, runTool, sleep, tryConnect, until, type Stage } from './harness';
+import { AGREE, CONSENT, JPEG, METRICS, NODES, PG, PNG, WORKERS, base, check, connect, file, joinAdmin, newPhone, openPushService, post, register, runTool, sleep, tryConnect, until, type Stage } from './harness';
 
 /** 오늘 기준으로 만 n세가 되는 생일(어제가 생일) */
 function birthFor(age: number) {
@@ -271,7 +271,7 @@ export async function core(stage: Stage, TTL: number) {
   const dev1 = await connect(rd.token, rd.me.id);
   const dev2 = await connect(rd2.token, rd.me.id);
   check('두 기기에서 함께 쓸 수 있다', dev1.init.me.id === dev2.init.me.id);
-  await dev1.ask('auth:logout', {});
+  await post('/api/auth/logout', {}, { Authorization: `Bearer ${rd.token}` });
   await sleep(200);
   const relogin = !(await tryConnect(rd.token));
   check('로그아웃한 기기의 열쇠는 더 쓸 수 없다', relogin === false && dev1.socket.disconnected);
@@ -357,8 +357,7 @@ export async function core(stage: Stage, TTL: number) {
   check('상대를 신고할 수 있다', reported.ok === true, reported);
   check('같은 상대를 처리 전에 또 신고할 수는 없다', (await e2.ask('report', { userId: c.id, reason: 'spam' })).ok === false);
 
-  const radmin = await register('운영자', ADMIN_PHONE);
-  const adm = await connect(radmin.token, radmin.me.id);
+  const adm = await joinAdmin();
   check('운영자 번호로 들어오면 운영자로 표시된다', adm.init.me.isAdmin === true);
   const st = await adm.ask('admin:stats');
   check('운영 현황을 볼 수 있다(모든 프로세스의 상태 포함)', st.ok && st.stats.users >= 6 && st.stats.online >= 3 && st.stats.workers.length === WORKERS * NODES && st.stats.openReports === 1, st.stats);
@@ -401,7 +400,7 @@ export async function core(stage: Stage, TTL: number) {
   const consents = await peek.all<{ doc: string }>('SELECT doc, version FROM consents WHERE user_id = $1', re.me.id);
   check('가입할 때의 동의가 문서별로 기록된다', consents.length === 4 && ['age14', 'location', 'privacy', 'terms'].every((d) => consents.some((x) => x.doc === d)), consents);
   const phoneCol = await peek.get('SELECT phone_hash, phone_tail, birth_date FROM users WHERE id = $1', re.me.id);
-  check('휴대폰 번호 원문은 저장하지 않는다', /^[0-9a-f]{64}$/.test(phoneCol.phone_hash) && phoneCol.phone_tail.length === 4 && phoneCol.birth_date === CONSENT.birthDate);
+  check('휴대폰 번호 원문은 저장하지 않는다', /^[0-9a-f]{64}$/.test(phoneCol.phone_hash) && phoneCol.phone_tail.length === 4 && phoneCol.birth_date.startsWith('v1.'));
   const locRows = await peek.get('SELECT COUNT(*) AS c, COUNT(ended_at) AS closed FROM location_logs');
   check('위치를 수집한 사실(누가·언제부터·언제까지)이 자동으로 기록된다', locRows.c >= 3 && locRows.closed >= 1, locRows);
   // 약관이 바뀐 상황을 만든다: 예전 판에 동의한 사람
@@ -426,8 +425,8 @@ export async function core(stage: Stage, TTL: number) {
   const root = path.join(stage.dirs[0], 'backups');
   const dated = fs.existsSync(root) ? fs.readdirSync(root).filter((n) => /^\d{4}-/.test(n)) : [];
   const names = dated[0] ? fs.readdirSync(path.join(root, dated[0])) : [];
-  const parts = PG ? ['db.jsonl.gz'] : ['app.db', 'secret.key', 'vapid.json'];
-  check('서버를 멈추지 않고 백업할 수 있다', backupRun.code === 0 && parts.every((n) => names.includes(n)), { out: backupRun.out.slice(-300), names });
+  const parts = PG ? ['db.jsonl.gz'] : ['app.db'];
+  check('서버를 멈추지 않고 백업할 수 있다', backupRun.code === 0 && names.join() === parts.join(), { out: backupRun.out.slice(-300), names });
   check('백업하는 동안에도 접속 상태가 지워지지 않는다', (await adm.ask('admin:stats')).stats.online >= 3);
 
   console.log('프로세스 하나가 죽었을 때');

@@ -3,7 +3,7 @@ import { CALL_GRACE_MS, CALL_RING_MS } from '../../config';
 import * as db from '../../db';
 import * as push from '../../push';
 import type { CallKind, CallLog, PublicUser } from '../../../shared/types';
-import { enqueue, handle, io, requireUser, toUser, userRoom, type S } from '../io';
+import { enqueue, handle, io, requireUser, toUser, tooFast, userRoom, type S } from '../io';
 import { AppError, newId } from '../validate';
 
 const ringTimers = new Map<string, NodeJS.Timeout>();
@@ -79,14 +79,15 @@ export function bind(socket: S) {
   });
 
   // 같은 줄에 세워 두어 보낸 차례대로 전해진다
-  socket.on('call:signal', (d: { callId?: string; data?: unknown }) =>
+  socket.on('call:signal', (d: { callId?: string; data?: unknown }) => {
+    if (socket.data.gated || tooFast(uid, 'signal', 300, 10_000)) return;
     enqueue(socket, async () => {
       const call = await callOf(d?.callId);
       if (!call || call.state !== 'active') return; // 수락 전에는 중계하지 않는다
       const target = otherSocket(call, socket.id);
       if (target) io.to(target).emit('call:signal', { callId: call.id, data: d.data });
-    }),
-  );
+    });
+  });
 }
 
 type Reason = 'timeout' | 'rejected' | 'canceled' | 'ended' | 'lost';

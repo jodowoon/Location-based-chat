@@ -20,6 +20,8 @@ export function openSqlite(file: string): SqliteDriver {
   raw.pragma('foreign_keys = ON');
   raw.pragma('busy_timeout = 5000');
   raw.pragma('cache_size = -32000');
+  // 지운 대화가 파일의 빈자리에 남지 않게 그 자리를 0 으로 덮는다
+  raw.pragma('secure_delete = ON');
 
   const cache = new Map<string, Prepared>();
   function prepare(sql: string): Prepared {

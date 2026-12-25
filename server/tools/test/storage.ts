@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as keys from '../../keys';
 import { exportTo, importFrom } from '../../dump';
 import { MIGRATIONS, history, migrate, toPostgres } from '../../sql/migrations';
 import { openSqlite } from '../../sql/sqlite';
@@ -20,7 +21,8 @@ INSERT INTO friends (user_id, friend_id, created_at) VALUES ('u1', 'u2', 7), ('u
 async function checkUpgraded(db: Driver, where: string) {
   const members = await db.all('SELECT user_id, spoke, read_at FROM room_members WHERE room_id = $1 ORDER BY user_id', 'r1');
   const room = await db.get('SELECT * FROM rooms WHERE id = $1', 'r1');
-  const kept = (await db.get('SELECT COUNT(*) AS c FROM messages WHERE body = $1', '옛 대화')).c === 1 && (await db.get('SELECT COUNT(*) AS c FROM friends')).c === 2;
+  const body = (await db.get('SELECT body FROM messages')).body;
+  const kept = body.startsWith('v1.') && keys.open(body, 'message:r1:u1') === '옛 대화' && (await db.get('SELECT COUNT(*) AS c FROM friends')).c === 2;
   const users = await db.all('SELECT id, visibility FROM users ORDER BY id');
   check(`예전 자료의 구조를 바꿔도 대화·친구가 그대로 남는다 (${where})`, kept && room.pair_key === 'u1:u2' && members.length === 2 && members[0].spoke === 1 && members[0].read_at === 15, { room, members });
   check(`위치 공유를 꺼 두었던 사람은 비공개로 이어진다 (${where})`, users[0].visibility === 'all' && users[1].visibility === 'none', users);
@@ -48,6 +50,7 @@ export async function storageChecks(stage: Stage) {
   const back = path.join(dir, 'back');
   const restored = await runTool(stage, 'restore.ts', ['latest', back]);
   const dated = restored.code === 0 ? fs.readdirSync(back).find((n) => /^\d{4}-/.test(n)) : undefined;
+  check('잠근 파일에는 열쇠가 함께 있어 이것과 암호만으로 되살릴 수 있다', PG || fs.readFileSync(path.join(back, 'keys', 'secret.key'), 'utf8') === fs.readFileSync(path.join(stage.dirs[0], 'secret.key'), 'utf8'));
   const now = (await stage.peek.get('SELECT COUNT(*) AS c FROM users')).c;
   const copy = openSqlite(PG ? path.join(dir, 'copy.db') : path.join(back, dated ?? '', 'app.db'));
   if (PG && dated) {
@@ -55,6 +58,8 @@ export async function storageChecks(stage: Stage) {
     await importFrom(copy, path.join(back, dated, 'db.jsonl.gz'));
   }
   const inside = dated ? (await copy.get('SELECT COUNT(*) AS c FROM users')).c : 0;
+  const chats = (await copy.get('SELECT COUNT(*) AS c FROM messages')).c + (await copy.get('SELECT COUNT(*) AS c FROM rooms')).c;
+  check('24시간 뒤 사라질 대화는 백업에 들어 있지 않다', chats === 0 && (await stage.peek.get('SELECT COUNT(*) AS c FROM messages')).c > 0, chats);
   await copy.close();
   check('올려 둔 백업을 풀면 자료가 온전히 들어 있다', inside === now && now > 5, { inside, now, out: restored.out.slice(-300) });
   const noPass = await runTool(stage, 'backup.ts', [], { BACKUP_PASSPHRASE: '' });
