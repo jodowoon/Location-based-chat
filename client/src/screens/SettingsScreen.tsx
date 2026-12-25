@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { BIO_MAX, NICKNAME_MAX } from '../../../shared/types';
+import { BIO_MAX, NICKNAME_MAX, STATUS_MAX, TAGS_MAX, type NotifyPrefs } from '../../../shared/types';
+import { TagPicker } from '../components/Tags';
+import { VisibilityPicker } from '../components/Visibility';
 import { deleteAccount, logout, unblockUser, updateProfile } from '../actions';
 import { disablePush, enablePush } from '../push';
 import Avatar from '../components/Avatar';
 import { IconCamera, IconChevron, IconShield } from '../icons';
 import { LEGAL_TITLES, type LegalDocId } from '../legalIndex';
-import { confirmDialog, openAdmin, openLegal, setTheme, toast, useStore, type Theme } from '../store';
+import { confirmDialog, openAdmin, openLegal, openSheet, setTheme, statusOf, toast, useStore, type Theme } from '../store';
 import { chars, resizeAvatar } from '../util';
+
+const toClock = (min: number) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+const toMinutes = (clock: string) => Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3, 5));
 
 export default function SettingsScreen() {
   const me = useStore((s) => s.me)!;
@@ -16,6 +21,8 @@ export default function SettingsScreen() {
   const [pushBusy, setPushBusy] = useState(false);
   const [nickname, setNickname] = useState(me.nickname);
   const [bio, setBio] = useState(me.bio);
+  const [status, setStatus] = useState(statusOf(me));
+  const [tags, setTags] = useState(me.tags);
   const [saving, setSaving] = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -24,14 +31,26 @@ export default function SettingsScreen() {
   useEffect(() => {
     setNickname(me.nickname);
     setBio(me.bio);
-  }, [me.nickname, me.bio]);
+    setStatus(statusOf(me));
+    setTags(me.tags);
+  }, [me.nickname, me.bio, me.status, me.tags.join()]);
 
-  const dirty = nickname.trim() !== me.nickname || bio.trim() !== me.bio;
+  const dirty = nickname.trim() !== me.nickname || bio.trim() !== me.bio || status.trim() !== statusOf(me) || tags.join() !== me.tags.join();
+  const setNotify = (patch: Partial<NotifyPrefs>) => updateProfile({ notify: { ...me.notify, ...patch } });
+  const quiet = me.notify.quiet;
+  const setQuiet = (patch: Partial<NotifyPrefs['quiet']>) =>
+    setNotify({ quiet: { ...quiet, ...patch, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || quiet.tz } });
   const valid = nickname.trim().length > 0;
 
   const save = async () => {
     setSaving(true);
-    if (await updateProfile({ nickname: nickname.trim(), bio: bio.trim() })) toast('프로필을 저장했어요');
+    if (await updateProfile({
+      nickname: nickname.trim(),
+      bio: bio.trim(),
+      tags,
+      // 바꾸지 않은 상태까지 다시 보내면 24시간이 새로 시작되므로 바꿨을 때만
+      ...(status.trim() !== statusOf(me) ? { status: status.trim() } : {}),
+    })) toast('프로필을 저장했어요');
     setSaving(false);
   };
 
@@ -92,24 +111,34 @@ export default function SettingsScreen() {
             placeholder="나를 한 줄로 소개해 보세요"
           />
         </label>
+        <label className="field">
+          <span>
+            지금 상태 <em>{chars(status)}/{STATUS_MAX}</em>
+          </span>
+          <input
+            value={status}
+            onChange={(e) => chars(e.target.value) <= STATUS_MAX && setStatus(e.target.value)}
+            placeholder="커피 마시는 중"
+          />
+          <small>지도에서 소개 대신 보이고, 24시간이 지나면 사라져요.</small>
+        </label>
+        <div className="field">
+          <span>
+            관심사 <em>{tags.length}/{TAGS_MAX}</em>
+          </span>
+          <TagPicker value={tags} onChange={setTags} max={TAGS_MAX} />
+        </div>
         <button className="btn primary wide" disabled={!dirty || !valid || saving} onClick={save}>
           {saving ? '저장하는 중' : '프로필 저장'}
         </button>
       </section>
 
-      <section className="card">
-        <label className="switch-row">
-          <span>
-            <b>내 위치 공유</b>
-            <small>끄면 다른 사람 지도에 내가 보이지 않아요. 나는 계속 다른 사람을 볼 수 있어요.</small>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={me.shareLocation}
-            onChange={(e) => updateProfile({ shareLocation: e.target.checked })}
-          />
-        </label>
+      <section className="card visibility-card">
+        <h2>내 위치 공개</h2>
+        <VisibilityPicker />
+      </section>
+
+      <section className="card switches">
         <label className="switch-row">
           <span>
             <b>대화·전화·친구 요청 알림</b>
@@ -135,6 +164,28 @@ export default function SettingsScreen() {
             }}
           />
         </label>
+        <label className="switch-row">
+          <span>
+            <b>알림에 내용 보이기</b>
+            <small>끄면 누가 무슨 말을 했는지 없이 "새 메시지가 왔어요"만 떠요.</small>
+          </span>
+          <input type="checkbox" role="switch" checked={me.notify.preview} onChange={(e) => setNotify({ preview: e.target.checked })} />
+        </label>
+        <label className="switch-row">
+          <span>
+            <b>방해 금지 시간</b>
+            <small>이 시간에는 대화도 전화도 알림이 울리지 않아요. 온 대화는 그대로 쌓여요.</small>
+          </span>
+          <input type="checkbox" role="switch" checked={quiet.on} onChange={(e) => setQuiet({ on: e.target.checked })} />
+        </label>
+        {quiet.on && (
+          <div className="quiet-times">
+            <input type="time" aria-label="시작 시각" value={toClock(quiet.from)} onChange={(e) => e.target.value && setQuiet({ from: toMinutes(e.target.value) })} />
+            <span>부터</span>
+            <input type="time" aria-label="끝 시각" value={toClock(quiet.to)} onChange={(e) => e.target.value && setQuiet({ to: toMinutes(e.target.value) })} />
+            <span>까지</span>
+          </div>
+        )}
       </section>
 
       <section className="card theme-card">
@@ -159,7 +210,7 @@ export default function SettingsScreen() {
           <IconShield size={22} />
           <span>
             <b>운영자 화면</b>
-            <small>신고 처리, 사진 검수, 사용자 정지, 서버 현황</small>
+            <small>신고 처리, 사진 검수, 사용자 정지, 서버 현황, 화면 오류</small>
           </span>
           <IconChevron size={20} />
         </button>
@@ -191,6 +242,8 @@ export default function SettingsScreen() {
           <li>24시간 동안 대화가 없던 대화방은 통째로 사라져요.</li>
           <li>친구 목록은 지워지지 않아요.</li>
           <li>음성·영상통화는 상대가 수락해야 연결돼요.</li>
+          <li>보낸 메시지를 삭제하면 상대의 대화방에서도 지워져요.</li>
+          <li>동네 대화방은 내 위치에서 3km 안에 있는 것만 들어갈 수 있어요.</li>
           <li>불쾌한 상대는 프로필이나 대화방에서 신고하고 차단할 수 있어요.</li>
         </ul>
       </section>
@@ -204,6 +257,14 @@ export default function SettingsScreen() {
           </button>
         ))}
       </section>
+
+      <button className="card nav-row devices-entry" onClick={() => openSheet('devices')}>
+        <span>
+          <b>로그인한 기기</b>
+          <small>어떤 기기에서 쓰고 있는지 보고 로그아웃시킬 수 있어요</small>
+        </span>
+        <IconChevron size={20} />
+      </button>
 
       <section className="card account">
         <span>

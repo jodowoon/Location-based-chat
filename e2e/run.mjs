@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { SHOTS as OUT, build, cleanup, launch, reporter, startBots, startServer } from './common.mjs';
 
-fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 build();
 const server = await startServer(3100, { ADMIN_PHONES: '010-5555-0009' });
@@ -112,7 +111,16 @@ try {
   await a.waitForTimeout(1500);
 
   // 프로필 → 대화
-  await a.locator('.map .pin').first().tap({ force: true });
+  // 사람들은 돌아다니므로 단추나 화면 끝에 가리지 않은 사람을 고른다
+  const spot = await a.evaluate(() => {
+    for (const el of document.querySelectorAll('.map .pin')) {
+      const b = el.getBoundingClientRect();
+      const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+      if (x > 30 && x < 320 && y > 190 && y < 690 && document.elementFromPoint(x, y)?.closest('.pin') === el) return { x, y };
+    }
+    return null;
+  });
+  await a.touchscreen.tap(spot.x, spot.y);
   await a.waitForSelector('.profile-sheet');
   await a.waitForTimeout(500);
   await shot(a, '06-프로필.png');
@@ -149,10 +157,9 @@ try {
   await a.waitForTimeout(600);
   const photoInfo = await a.evaluate(async () => {
     const img = document.querySelector('.msg.mine .photo-bubble img');
-    const size = (await (await fetch(img.src)).blob()).size;
-    return { w: img.naturalWidth, src: img.getAttribute('src'), size };
+    return { w: img.naturalWidth, src: img.src.slice(0, 23), size: (img.src.length * 3) / 4 };
   });
-  ok('사진을 보내면 줄어든 크기로 대화에 올라간다', photoInfo.w > 0 && photoInfo.w <= 1280 && photoInfo.src.startsWith('/uploads/chat/') && photoInfo.size < 480000, JSON.stringify(photoInfo));
+  ok('사진을 보내면 줄어든 크기로 대화에 올라간다', photoInfo.w > 0 && photoInfo.w <= 1280 && photoInfo.src.startsWith('data:image/jpeg') && photoInfo.size < 480000, JSON.stringify(photoInfo));
   await a.fill('.composer textarea', '아 씨발 깜짝이야');
   await a.tap('.send');
   await a.waitForFunction(() => [...document.querySelectorAll('.msg.mine .bubble')].some((b) => b.textContent.includes('＊＊')), null, { timeout: 5000 });
@@ -361,7 +368,7 @@ try {
   await a.locator('.theme-card .seg button').nth(1).tap();
 
   // 푸시 알림 켜기 (A)
-  const pushSwitch = a.locator('.switch-row input').nth(1);
+  const pushSwitch = a.locator('.switch-row input').first();
   await pushSwitch.scrollIntoViewIfNeeded();
   await a.waitForTimeout(500);
   await shot(a, '15-내정보-알림과계정.png');

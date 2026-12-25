@@ -142,3 +142,40 @@ export const IconShield = make(
   </>,
 );
 export const IconChevron = make(<path d="m9.5 6 6 6-6 6" fill="none" />);
+export const IconGlobe = make(
+  <>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.2 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.2-3.6-8.5s1.2-6.1 3.6-8.5Z" fill="none" />
+  </>,
+);
+export const IconEyeOff = make(
+  <>
+    <path d="M10 6.3c.6-.1 1.3-.2 2-.2 5 0 8.3 4.2 9.3 5.9-.5.9-1.6 2.4-3.2 3.7M6.3 7.9A14 14 0 0 0 2.7 12c1 1.7 4.3 5.9 9.3 5.9 1.5 0 2.8-.4 4-.9M10 10.2a2.7 2.7 0 0 0 3.8 3.8" fill="none" />
+    <path d="m4 4 16 16" />
+  </>,
+);
+export const IconList = make(<path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01" fill="none" />);
+export const IconTag = make(
+  <>
+    <path d="M12.5 3.5H20a.5.5 0 0 1 .5.5v7.5L12 20a1.5 1.5 0 0 1-2.1 0L4 14.1A1.5 1.5 0 0 1 4 12Z" />
+    <circle cx="16" cy="8" r="1.3" />
+  </>,
+);
+export const IconReply = make(<path d="M9.5 5.5 4 11l5.5 5.5M4.5 11H14a6 6 0 0 1 6 6v1.5" fill="none" />);
+export const IconCopy = make(
+  <>
+    <rect x="8.5" y="8.5" width="12" height="12" rx="2.5" />
+    <path d="M15.5 5.5v-.5A1.5 1.5 0 0 0 14 3.5H5A1.5 1.5 0 0 0 3.5 5v9A1.5 1.5 0 0 0 5 15.5h.5" fill="none" />
+  </>,
+);
+export const IconTrash = make(<path d="M4.5 6.5h15M9.5 6.5v-2h5v2M6.5 6.5l.9 13h9.2l.9-13M10.5 10.5v5.5M13.5 10.5v5.5" fill="none" />);
+export const IconPlay = make(<path d="M8 5.5v13l10.5-6.5Z" />);
+export const IconPause = make(<path d="M8.5 6v12M15.5 6v12" strokeWidth={3.4} />);
+export const IconFlip = make(<path d="M4.5 11a7.5 7.5 0 0 1 13-4.5L20 9M20 4.5V9h-4.5M19.5 13a7.5 7.5 0 0 1-13 4.5L4 15M4 19.5V15h4.5" fill="none" />);
+export const IconBellOff = make(
+  <>
+    <path d="M7 9.5V14l-1.8 2.5H16M9 6a4.6 4.6 0 0 1 8 3.3v3.2M10.2 19.5a2 2 0 0 0 3.6 0" fill="none" />
+    <path d="m4 4 16 16" />
+  </>,
+);
+export const IconAlert = make(<path d="M12 7.5v5.5M12 16.5h.01M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Z" fill="none" />);

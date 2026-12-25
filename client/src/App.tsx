@@ -2,6 +2,10 @@ import { lazy, Suspense, useEffect } from 'react';
 import CallOverlay from './components/CallOverlay';
 import { ConfirmDialog, Toasts } from './components/Overlays';
 import ProfileSheet from './components/ProfileSheet';
+import DevicesSheet from './components/DevicesSheet';
+import NearbySheet from './components/NearbySheet';
+import { TagFilterSheet } from './components/Tags';
+import { VisibilitySheet } from './components/Visibility';
 import TabBar from './components/TabBar';
 import { startGeo } from './geo';
 import ChatRoom from './screens/ChatRoom';
@@ -33,6 +37,7 @@ export default function App() {
   const suspended = useStore((s) => s.suspended);
   const gated = useStore((s) => !!s.me && (s.me.needsConsent || s.me.needsBirthDate));
   const adminOpen = useStore((s) => s.adminOpen);
+  const sheet = useStore((s) => s.sheet);
 
   useEffect(() => {
     const t = useStore.getState().token;
@@ -107,6 +112,10 @@ export default function App() {
         )}
       </main>
       <TabBar />
+      {(sheet === 'people' || sheet === 'groups') && <NearbySheet kind={sheet} />}
+      {sheet === 'tags' && <TagFilterSheet />}
+      {sheet === 'visibility' && <VisibilitySheet />}
+      {sheet === 'devices' && <DevicesSheet />}
       {openRoomId && <ChatRoom key={openRoomId} roomId={openRoomId} />}
       <ProfileSheet />
       {adminOpen && (

@@ -252,6 +252,8 @@ export async function extra({ peek, servers }: Stage) {
   const rep = await p2.ask('report', { userId: s.id, reason: 'spam', roomId: gid });
   const evidence = JSON.parse((await peek.get('SELECT evidence FROM reports WHERE target_id = $1', s.id)).evidence);
   check('동네 대화방에서 신고하면 그 사람의 말만 붙는다', rep.ok && evidence.length >= 2 && evidence.every((m: any) => m.senderId === s.id), evidence);
+  const names = async (c: Client) => ((await c.ask('room:history', { roomId: gid })).users ?? []).map((u: any) => u.id);
+  check('지난 대화를 읽으면 말한 사람의 이름이 함께 오고, 차단한 사람은 빠진다', (await names(p2)).includes(s.id) && !(await names(a)).includes(s.id), await names(a));
   check('방장이 아니면 내보낼 수 없다', (await a.ask('group:kick', { roomId: gid, userId: p2.id })).ok === false);
   await p.ask('group:kick', { roomId: gid, userId: s.id });
   check('방장이 내보내면 방에서 빠지고 다시 들어올 수 없다', (await until(s, 'room:deleted', (d) => d.roomId === gid))?.kicked === true && (await s.ask('group:join', { roomId: gid, ...HERE })).ok === false && (await s.ask('group:nearby', HERE)).groups.length === 0);

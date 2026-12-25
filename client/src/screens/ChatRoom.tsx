@@ -1,21 +1,30 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { MESSAGE_MAX } from '../../../shared/types';
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { MESSAGE_MAX, type ReplyRef } from '../../../shared/types';
 import {
   acceptFriend,
   blockUser,
   cancelFriendRequest,
   declineFriend,
   leaveRoom,
+  muteRoom,
+  react,
   requestFriend,
   sendMessage,
   sendPhoto,
+  sendVoice,
 } from '../actions';
 import { startCall } from '../call';
 import Avatar from '../components/Avatar';
-import { IconBack, IconImage, IconLock, IconMore, IconPhone, IconSend, IconSmile, IconUserPlus, IconVideo } from '../icons';
-import { send } from '../socket';
-import { closeRoom, confirmDialog, friendStateOf, openPhoto, openProfile, openReport, patchRoom, serverNow, useStore } from '../store';
-import { callText, emojiOnly, fmtDay, fmtTime, parseCall } from '../util';
+import MembersSheet from '../components/MembersSheet';
+import MessageSheet from '../components/MessageSheet';
+import { Recorder, VoiceBubble } from '../components/Voice';
+import { useMedia } from '../media';
+import { retry } from '../outbox';
+import { canRecord } from '../voice';
+import { IconAlert, IconBack, IconBellOff, IconClose, IconImage, IconLock, IconMic, IconMore, IconPhone, IconSend, IconSmile, IconUserPlus, IconVideo } from '../icons';
+import { loadOlder, send } from '../socket';
+import { closeRoom, confirmDialog, dropUnsent, friendStateOf, openPhoto, openProfile, openReport, openSheet, patchRoom, serverNow, useStore, type AnyMessage } from '../store';
+import { callText, emojiOnly, faceOf, fmtDay, fmtTime, linkParts, nameOf, parseCall, previewOf } from '../util';
 
 const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
 
@@ -23,17 +32,28 @@ const EMOJI = [...'😀😂🥹😊😍🥰😘😎🤔😅😭😡🥺😴🤗�
 
 export default function ChatRoom({ roomId }: { roomId: string }) {
   const room = useStore((s) => s.rooms[roomId]);
-  const messages = useStore((s) => s.messages[roomId]);
+  const landed = useStore((s) => s.messages[roomId]);
+  const unsent = useStore((s) => s.unsent);
+  const more = useStore((s) => !!s.more[roomId]);
+  const people = useStore((s) => s.people);
+  const blocked = useStore((s) => s.blocked);
+  const connected = useStore((s) => s.connected);
+  const membersOpen = useStore((s) => s.sheet === 'members');
   const meId = useStore((s) => s.me?.id);
-  const online = useStore((s) => (room ? !!s.online[room.peer.id] : false));
-  const friendState = useStore((s) => (room ? friendStateOf(s, room.peer.id) : 'none'));
-  const canCall = useStore((s) => (room ? room.canFriend || !!s.friends[room.peer.id] : false));
-  const typingUntil = useStore((s) => s.typing[roomId] ?? 0);
+  const peerId = room?.peer?.id;
+  const online = useStore((s) => !!peerId && !!s.online[peerId]);
+  const friendState = useStore((s) => (peerId ? friendStateOf(s, peerId) : 'none'));
+  const canCall = useStore((s) => !!peerId && (!!room?.canFriend || !!s.friends[peerId]));
+  const typing = useStore((s) => s.typing[roomId]);
+  const typingUntil = typing?.until ?? 0;
   useStore((s) => s.clock);
 
   const [text, setText] = useState('');
   const [menu, setMenu] = useState(false);
   const [emoji, setEmoji] = useState(false);
+  const [picked, setPicked] = useState<AnyMessage | null>(null);
+  const [reply, setReply] = useState<ReplyRef | null>(null);
+  const [recording, setRecording] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -49,12 +69,22 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
   }, [typingUntil]);
   const peerTyping = typingUntil > Date.now();
 
-  // 새 대화가 오면 맨 아래로 — 단, 위로 올려 지난 대화를 읽는 중이면 그대로 둔다
+  // 올라간 대화 뒤에 아직 보내는 중인 내 메시지를 잇는다
+  const messages: AnyMessage[] | undefined = useMemo(() => landed && [...landed, ...unsent.filter((m) => m.roomId === roomId)], [landed, unsent, roomId]);
+
+  // 새 대화가 오면 맨 아래로 — 단, 위로 올려 지난 대화를 읽는 중이면 그대로 둔다.
+  // 위쪽에 지난 대화가 더 붙으면 늘어난 만큼 내려서 보던 자리를 지킨다.
   const count = messages?.length ?? 0;
+  const firstId = landed?.[0]?.id;
+  const before = useRef<{ id: number | undefined; height: number }>({ id: undefined, height: 0 });
   useLayoutEffect(() => {
     const el = listRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [count, peerTyping, friendState, room?.canFriend]);
+    if (!el) return;
+    const was = before.current;
+    if (was.id !== undefined && firstId !== undefined && firstId < was.id) el.scrollTop += el.scrollHeight - was.height;
+    else if (stick.current) el.scrollTop = el.scrollHeight;
+    before.current = { id: firstId, height: el.scrollHeight };
+  }, [count, firstId, landed, peerTyping, friendState, room?.canFriend, reply]);
 
   // 화면으로 돌아오면 그동안 온 대화를 읽음 처리
   useEffect(() => {
@@ -69,15 +99,29 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
 
   if (!room) return null;
   const peer = room.peer;
+  const group = room.kind === 'group';
+  const title = nameOf(room);
+  /** 말한 사람. 단체방에서 이미 나간 사람은 이름을 모를 수 있다 */
+  const person = (id: string) => (peer?.id === id ? peer : people[id]);
+  const label = (id: string) => (id === meId ? '나' : (person(id)?.nickname ?? '나간 사람'));
+  const toBottom = () => {
+    const el = listRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  };
+  const takeReply = () => {
+    const ref = reply ?? undefined;
+    stick.current = true;
+    setReply(null);
+    return ref;
+  };
 
   const submit = () => {
     const body = text.trim();
     if (!body) return;
-    stick.current = true;
     setText('');
     setEmoji(false);
     if (inputRef.current) inputRef.current.style.height = 'auto';
-    sendMessage(roomId, body);
+    sendMessage(roomId, body, takeReply());
     inputRef.current?.focus();
   };
 
@@ -98,31 +142,36 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
   // 상대가 읽은 내 마지막 대화 — 그 아래에만 '읽음'을 붙인다
   let lastMineRead: number | undefined;
   for (const m of messages ?? []) {
-    if (m.senderId === meId && !m.pending && m.createdAt <= room.peerReadAt) lastMineRead = m.id;
+    if (m.senderId === meId && !m.state && !group && m.createdAt <= room.peerReadAt) lastMineRead = m.id;
   }
 
   return (
-    <section className="room" aria-label={`${peer.nickname}님과의 대화`}>
+    <section className="room" aria-label={group ? `${title} 대화방` : `${title}님과의 대화`}>
       <header className="room-head">
         <button className="icon-btn" aria-label="뒤로" onClick={closeRoom}>
           <IconBack />
         </button>
-        <button className="room-peer" onClick={() => openProfile(peer)}>
-          <Avatar user={peer} size={38} online={online} />
+        <button className="room-peer" onClick={() => (peer ? openProfile(peer) : openSheet('members'))}>
+          <Avatar user={faceOf(room)} size={38} online={online} square={group} />
           <span>
             <b>
-              {peer.nickname}
+              {title}
               {friendState === 'friends' && <span className="tag">친구</span>}
+              {room.muted && <IconBellOff size={14} />}
             </b>
-            <small>{online ? '접속 중' : '지금은 접속해 있지 않아요'}</small>
+            <small>{!connected ? '다시 연결하는 중' : group ? `${room.memberCount}명` : online ? '접속 중' : '지금은 접속해 있지 않아요'}</small>
           </span>
         </button>
-        <button className={`icon-btn${canCall ? '' : ' locked'}`} aria-label="음성통화" aria-disabled={!canCall} onClick={() => startCall(peer, 'audio')}>
-          <IconPhone size={22} />
-        </button>
-        <button className={`icon-btn${canCall ? '' : ' locked'}`} aria-label="영상통화" aria-disabled={!canCall} onClick={() => startCall(peer, 'video')}>
-          <IconVideo size={23} />
-        </button>
+        {peer && (
+          <>
+            <button className={`icon-btn${canCall ? '' : ' locked'}`} aria-label="음성통화" aria-disabled={!canCall} onClick={() => startCall(peer, 'audio')}>
+              <IconPhone size={22} />
+            </button>
+            <button className={`icon-btn${canCall ? '' : ' locked'}`} aria-label="영상통화" aria-disabled={!canCall} onClick={() => startCall(peer, 'video')}>
+              <IconVideo size={23} />
+            </button>
+          </>
+        )}
         <button className="icon-btn" aria-label="더 보기" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>
           <IconMore />
         </button>
@@ -134,9 +183,29 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
                 role="menuitem"
                 onClick={() => {
                   setMenu(false);
+                  void muteRoom(roomId, !room.muted);
+                }}
+              >
+                {room.muted ? '알림 켜기' : '알림 끄기'}
+              </button>
+              {group && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setMenu(false);
+                    openSheet('members');
+                  }}
+                >
+                  들어와 있는 사람
+                </button>
+              )}
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
                   confirmDialog({
                     title: '대화방을 나갈까요?',
-                    body: '나눈 대화가 두 사람 모두에게서 바로 지워져요.',
+                    body: group ? '나만 나가고 다른 사람들의 대화는 그대로 남아요.' : '나눈 대화가 두 사람 모두에게서 바로 지워져요.',
                     confirmLabel: '나가기',
                     danger: true,
                     onConfirm: () => leaveRoom(roomId),
@@ -145,37 +214,41 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
               >
                 대화방 나가기
               </button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  setMenu(false);
-                  openReport(peer);
-                }}
-              >
-                신고
-              </button>
-              <button
-                role="menuitem"
-                className="danger"
-                onClick={() => {
-                  setMenu(false);
-                  confirmDialog({
-                    title: `${peer.nickname}님을 차단할까요?`,
-                    body: '서로 지도에서 보이지 않고, 대화와 통화를 걸 수 없어요. 이 대화방도 지워져요.',
-                    confirmLabel: '차단',
-                    danger: true,
-                    onConfirm: () => blockUser(peer),
-                  });
-                }}
-              >
-                차단
-              </button>
+              {peer && (
+                <>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setMenu(false);
+                      openReport(peer);
+                    }}
+                  >
+                    신고
+                  </button>
+                  <button
+                    role="menuitem"
+                    className="danger"
+                    onClick={() => {
+                      setMenu(false);
+                      confirmDialog({
+                        title: `${peer.nickname}님을 차단할까요?`,
+                        body: '서로 지도에서 보이지 않고, 대화와 통화를 걸 수 없어요. 이 대화방도 지워져요.',
+                        confirmLabel: '차단',
+                        danger: true,
+                        onConfirm: () => blockUser(peer),
+                      });
+                    }}
+                  >
+                    차단
+                  </button>
+                </>
+              )}
             </div>
           </>
         )}
       </header>
 
-      {friendState !== 'friends' && (
+      {peer && friendState !== 'friends' && (
         <div className={`friend-bar${room.canFriend ? ' open' : ''}`}>
           {friendState === 'received' ? (
             <>
@@ -216,11 +289,13 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          if (more && el.scrollTop < 240) void loadOlder(roomId);
         }}
       >
         <p className="room-rule">대화는 보낸 지 24시간이 지나면 사라져요</p>
+        {more && <p className="room-rule">지난 대화를 불러오는 중이에요</p>}
         {!messages && <p className="room-empty">대화를 불러오는 중이에요</p>}
-        {messages?.length === 0 && <p className="room-empty">{peer.nickname}님에게 먼저 인사를 건네 보세요</p>}
+        {messages?.length === 0 && <p className="room-empty">{group ? '아직 나눈 대화가 없어요' : `${title}님에게 먼저 인사를 건네 보세요`}</p>}
         {messages?.map((m, i) => {
           const prev = messages[i - 1];
           const next = messages[i + 1];
@@ -228,17 +303,26 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           const day = fmtDay(m.createdAt, now);
           const newDay = !prev || fmtDay(prev.createdAt, now) !== day;
           const minute = Math.floor(m.createdAt / 60_000);
+          const key = m.clientId ?? m.id;
+          if (m.kind === 'system') {
+            return (
+              <Fragment key={key}>
+                {newDay && <p className="room-day">{day}</p>}
+                <p className="room-notice">{m.body}</p>
+              </Fragment>
+            );
+          }
           if (m.kind === 'call') {
             const log = parseCall(m.body);
             const missed = log && log.result === 'missed' && !mine;
             return (
-              <Fragment key={m.id}>
+              <Fragment key={key}>
                 {newDay && <p className="room-day">{day}</p>}
                 <p className={`call-log${missed ? ' missed' : ''}`}>
                   {log?.kind === 'video' ? <IconVideo size={15} /> : <IconPhone size={14} />}
                   <span>{log ? callText(log, mine) : '통화'}</span>
                   <time>{fmtTime(m.createdAt)}</time>
-                  {missed && (
+                  {missed && peer && (
                     <button className="link" onClick={() => startCall(peer, log.kind)}>
                       다시 걸기
                     </button>
@@ -247,44 +331,65 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
               </Fragment>
             );
           }
-          const sameGroup = (o: typeof m | undefined) => !!o && o.kind !== 'call' && o.senderId === m.senderId && Math.floor(o.createdAt / 60_000) === minute;
+          const sameGroup = (o: AnyMessage | undefined) =>
+            !!o && !['call', 'system'].includes(o.kind) && o.senderId === m.senderId && Math.floor(o.createdAt / 60_000) === minute;
           const first = newDay || !sameGroup(prev);
           const last = !sameGroup(next);
+          const who = person(m.senderId);
           return (
-            <Fragment key={m.id}>
+            <Fragment key={key}>
               {newDay && <p className="room-day">{day}</p>}
-              <div className={`msg${mine ? ' mine' : ''}${first ? ' first' : ''}${last ? ' last' : ''}${m.pending ? ' pending' : ''}`}>
-                {!mine && <span className="msg-face">{first && <Avatar user={peer} size={32} />}</span>}
-                {m.kind === 'image' ? (
-                  <button className="photo-bubble" aria-label="사진 크게 보기" onClick={() => openPhoto(m.body)}>
-                    <img
-                      src={m.body}
-                      alt={mine ? '내가 보낸 사진' : `${peer.nickname}님이 보낸 사진`}
-                      onLoad={() => {
-                        const el = listRef.current;
-                        if (el && stick.current) el.scrollTop = el.scrollHeight;
-                      }}
-                    />
-                  </button>
-                ) : (
-                  <p className={`bubble${emojiOnly(m.body) ? ' big' : ''}`}>{m.body}</p>
-                )}
-                {last && (
-                  <span className="msg-meta">
-                    {m.id === lastMineRead && <em>읽음</em>}
-                    <time>{fmtTime(m.createdAt)}</time>
+              {group && first && !mine && <p className="msg-name">{label(m.senderId)}</p>}
+              <div
+                id={`m${m.id}`}
+                className={`msg${mine ? ' mine' : ''}${first ? ' first' : ''}${last ? ' last' : ''}${m.state === 'sending' ? ' pending' : ''}${m.state === 'failed' ? ' failed' : ''}`}
+              >
+                {!mine && (
+                  <span className="msg-face">
+                    {first && who && (
+                      <button aria-label={`${who.nickname} 프로필`} onClick={() => openProfile(who)}>
+                        <Avatar user={who} size={32} />
+                      </button>
+                    )}
                   </span>
                 )}
+                <Body
+                  m={m}
+                  mine={mine}
+                  meId={meId}
+                  from={label(m.senderId)}
+                  replyName={m.replyTo ? label(m.replyTo.senderId) : ''}
+                  replyHidden={!!m.replyTo && blocked.some((u) => u.id === m.replyTo!.senderId)}
+                  onPick={setPicked}
+                  onLoad={toBottom}
+                />
+                {m.state === 'failed' ? (
+                  <span className="msg-failed">
+                    <IconAlert size={15} />
+                    <button onClick={() => retry(m.clientId!)}>다시 보내기</button>
+                    <button onClick={() => dropUnsent(m.clientId!)}>지우기</button>
+                  </span>
+                ) : m.state === 'sending' && !connected ? (
+                  <span className="msg-meta">연결되면 보내요</span>
+                ) : (
+                  last && (
+                    <span className="msg-meta">
+                      {m.id === lastMineRead && <em>읽음</em>}
+                      <time>{fmtTime(m.createdAt)}</time>
+                    </span>
+                  )
+                )}
               </div>
+              {m.state === 'failed' && m.why && <p className="msg-why">{m.why}</p>}
             </Fragment>
           );
         })}
         {peerTyping && (
           <div className="msg first last">
             <span className="msg-face">
-              <Avatar user={peer} size={32} />
+              {person(typing!.userId) && <Avatar user={person(typing!.userId)!} size={32} />}
             </span>
-            <p className="bubble typing" aria-label="입력 중">
+            <p className="bubble typing" aria-label={`${typing!.name}님이 입력 중`}>
               <i />
               <i />
               <i />
@@ -307,7 +412,20 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           ))}
         </div>
       )}
+      {reply && (
+        <div className="reply-bar">
+          <span>
+            <b>{reply.senderId === meId ? '내 메시지에 답장' : `${label(reply.senderId)}님에게 답장`}</b>
+            <small>{previewOf(reply, reply.senderId === meId)}</small>
+          </span>
+          <button className="icon-btn" aria-label="답장 취소" onClick={() => setReply(null)}>
+            <IconClose size={19} />
+          </button>
+        </div>
+      )}
+      {recording && <Recorder onDone={() => setRecording(false)} onSend={(data, sec) => sendVoice(roomId, data, sec, takeReply())} />}
       <form
+        hidden={recording}
         className="composer"
         onSubmit={(e) => {
           e.preventDefault();
@@ -323,8 +441,7 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
             const file = e.target.files?.[0];
             e.target.value = '';
             if (!file) return;
-            stick.current = true;
-            sendPhoto(roomId, file);
+            void sendPhoto(roomId, file, takeReply());
           }}
         />
         <button type="button" className="tool" aria-label="사진 보내기" onClick={() => fileRef.current?.click()}>
@@ -350,10 +467,152 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
             }
           }}
         />
-        <button className="send" aria-label="보내기" disabled={!text.trim()} onMouseDown={(e) => e.preventDefault()}>
-          <IconSend size={21} />
-        </button>
+        {!text.trim() && canRecord() ? (
+          <button
+            type="button"
+            className="send mic"
+            aria-label="음성 메시지 녹음"
+            onClick={() => {
+              setEmoji(false);
+              setRecording(true);
+            }}
+          >
+            <IconMic size={21} />
+          </button>
+        ) : (
+          <button className="send" aria-label="보내기" disabled={!text.trim()} onMouseDown={(e) => e.preventDefault()}>
+            <IconSend size={21} />
+          </button>
+        )}
       </form>
+
+      {membersOpen && group && <MembersSheet roomId={roomId} />}
+      {picked && (
+        <MessageSheet
+          message={picked}
+          onClose={() => setPicked(null)}
+          onReply={() => {
+            setReply({ id: picked.id, senderId: picked.senderId, kind: picked.kind, body: picked.body });
+            inputRef.current?.focus();
+          }}
+        />
+      )}
     </section>
+  );
+}
+
+interface BodyProps {
+  m: AnyMessage;
+  mine: boolean;
+  meId: string | undefined;
+  from: string;
+  replyName: string;
+  replyHidden: boolean;
+  onPick: (m: AnyMessage) => void;
+  onLoad: () => void;
+}
+
+/** 말풍선 하나. 길게 누르거나(휴대폰) 오른쪽 단추를 누르면(컴퓨터) 메뉴가 나온다 */
+const Body = memo(
+  function Body({ m, mine, meId, from, replyName, replyHidden, onPick, onLoad }: BodyProps) {
+    const timer = useRef(0);
+    const held = useRef(false);
+    const pickable = !m.state && m.kind !== 'deleted';
+    const pick = () => {
+      held.current = true;
+      navigator.vibrate?.(12);
+      onPick(m);
+    };
+    const cancel = () => clearTimeout(timer.current);
+    useEffect(() => cancel, []);
+
+    const r = m.replyTo;
+    const goTo = () => {
+      const el = r && document.getElementById(`m${r.id}`);
+      if (!el) return;
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el.classList.remove('flash');
+      requestAnimationFrame(() => el.classList.add('flash'));
+    };
+
+    return (
+      <div
+        className="msg-body"
+        {...(pickable && {
+          onPointerDown: () => {
+            held.current = false;
+            cancel();
+            timer.current = window.setTimeout(pick, 450);
+          },
+          onPointerUp: cancel,
+          onPointerCancel: cancel,
+          onPointerMove: (e: React.PointerEvent) => (Math.abs(e.movementX) > 3 || Math.abs(e.movementY) > 3) && cancel(),
+          onContextMenu: (e: React.MouseEvent) => {
+            e.preventDefault();
+            cancel();
+            if (!held.current) pick();
+          },
+          // 길게 눌러 메뉴를 연 손가락을 떼면서 사진이나 링크까지 열리지 않게
+          onClickCapture: (e: React.MouseEvent) => {
+            if (!held.current) return;
+            held.current = false;
+            e.preventDefault();
+            e.stopPropagation();
+          },
+        })}
+      >
+        {r && (
+          <button className="quote" onClick={goTo}>
+            <b>{replyHidden ? '답장' : replyName}</b>
+            <span>{replyHidden ? '볼 수 없는 메시지예요' : previewOf(r, r.senderId === meId)}</span>
+          </button>
+        )}
+        {m.kind === 'image' ? (
+          <Photo url={m.body} alt={mine ? '내가 보낸 사진' : `${from}님이 보낸 사진`} onLoad={onLoad} />
+        ) : m.kind === 'voice' ? (
+          <VoiceBubble url={m.body} sec={m.sec ?? 1} mine={mine} />
+        ) : m.kind === 'deleted' ? (
+          <p className="bubble deleted">삭제된 메시지예요</p>
+        ) : (
+          <p className={`bubble${emojiOnly(m.body) ? ' big' : ''}`}>
+            {linkParts(m.body).map((x, i) =>
+              x.href ? (
+                <a key={i} href={x.href} target="_blank" rel="noopener noreferrer nofollow" draggable={false}>
+                  {x.text}
+                </a>
+              ) : (
+                x.text
+              ),
+            )}
+          </p>
+        )}
+        {m.reactions && Object.keys(m.reactions).length > 0 && (
+          <div className="reactions">
+            {Object.entries(m.reactions).map(([e, ids]) => (
+              <button key={e} aria-pressed={!!meId && ids.includes(meId)} aria-label={`${e} ${ids.length}명`} onClick={() => react(m.id, e)}>
+                {e}
+                {ids.length > 1 && <span>{ids.length}</span>}
+              </button>
+            ))}
+          </div>
+        )}
+        {pickable && (
+          <button className="msg-more" aria-label="메시지 메뉴" onClick={() => onPick(m)}>
+            <IconMore size={16} />
+          </button>
+        )}
+      </div>
+    );
+  },
+  (a, b) => a.m === b.m && a.meId === b.meId && a.from === b.from && a.replyName === b.replyName && a.replyHidden === b.replyHidden,
+);
+
+function Photo({ url, alt, onLoad }: { url: string; alt: string; onLoad: () => void }) {
+  const src = useMedia(url);
+  if (src === 'error') return <p className="bubble deleted">사진을 불러오지 못했어요</p>;
+  return (
+    <button className="photo-bubble" aria-label="사진 크게 보기" onClick={() => openPhoto(url)}>
+      {src ? <img src={src} alt={alt} draggable={false} onLoad={onLoad} /> : <span className="photo-wait" />}
+    </button>
   );
 }

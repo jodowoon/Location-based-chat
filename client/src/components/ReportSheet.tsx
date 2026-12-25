@@ -4,7 +4,8 @@ import { reportUser } from '../actions';
 import { openReport, useStore } from '../store';
 
 export default function ReportSheet() {
-  const user = useStore((s) => s.reporting);
+  const reporting = useStore((s) => s.reporting);
+  const user = reporting?.user;
   const [reason, setReason] = useState<ReportReason | null>(null);
   const [detail, setDetail] = useState('');
   const [alsoBlock, setAlsoBlock] = useState(true);
@@ -22,7 +23,7 @@ export default function ReportSheet() {
   const submit = async () => {
     if (!reason || busy) return;
     setBusy(true);
-    const ok = await reportUser(user, reason, detail.trim(), alsoBlock);
+    const ok = await reportUser(user, reason, detail.trim(), alsoBlock, reporting.roomId);
     setBusy(false);
     if (ok) close();
   };
@@ -33,7 +34,7 @@ export default function ReportSheet() {
         <span className="sheet-grip" />
         <h2>{user.nickname}님을 신고해요</h2>
         <p className="sheet-note">
-          지금 대화방에 있는 대화가 신고와 함께 운영자에게 전달돼요. 상대에게는 누가 신고했는지 알리지 않아요.
+          {reporting.roomId ? '이 대화방에서 이 사람이 한 말이' : '지금 대화방에 있는 대화가'} 신고와 함께 운영자에게 전달돼요. 상대에게는 누가 신고했는지 알리지 않아요.
         </p>
         <div className="choices" role="radiogroup" aria-label="신고 사유">
           {(Object.keys(REPORT_REASONS) as ReportReason[]).map((key) => (

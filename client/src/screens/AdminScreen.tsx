@@ -4,24 +4,28 @@ import {
   FOREVER,
   REPORT_REASONS,
   type AdminAction,
+  type AdminError,
   type AdminPhoto,
   type AdminReport,
   type AdminStats,
   type AdminUser,
 } from '../../../shared/types';
 import Avatar from '../components/Avatar';
+import { VoiceBubble } from '../components/Voice';
+import { useMedia } from '../media';
 import { IconBack } from '../icons';
 import { ask } from '../socket';
 import { confirmDialog, openAdmin, openPhoto, toast } from '../store';
 import { callText, fmtDate, fmtDateTime, parseCall } from '../util';
 
-type Tab = 'stats' | 'reports' | 'photos' | 'users' | 'words';
+type Tab = 'stats' | 'reports' | 'photos' | 'users' | 'words' | 'errors';
 const TABS: [Tab, string][] = [
   ['stats', '현황'],
   ['reports', '신고'],
   ['photos', '사진'],
   ['users', '사용자'],
   ['words', '금지어'],
+  ['errors', '오류'],
 ];
 
 const fail = (e: unknown) => toast((e as Error).message, 'error');
@@ -61,7 +65,7 @@ export default function AdminScreen() {
       </header>
       <nav className="admin-tabs" role="tablist">
         {TABS.map(([key, label]) => {
-          const n = key === 'reports' ? stats?.openReports : key === 'photos' ? stats?.pendingPhotos : 0;
+          const n = key === 'reports' ? stats?.openReports : key === 'photos' ? stats?.pendingPhotos : key === 'errors' ? stats?.openErrors : 0;
           return (
             <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''} onClick={() => setTab(key)}>
               {label}
@@ -76,6 +80,7 @@ export default function AdminScreen() {
         {tab === 'photos' && <Photos onChange={loadStats} />}
         {tab === 'users' && <Users />}
         {tab === 'words' && <Words />}
+        {tab === 'errors' && <Errors onChange={loadStats} />}
       </div>
     </section>
   );
@@ -83,6 +88,7 @@ export default function AdminScreen() {
 
 function Stats({ stats }: { stats: AdminStats | null }) {
   if (!stats) return <p className="admin-empty">불러오는 중이에요</p>;
+  const nodes = new Set(stats.workers.map((w) => w.node)).size;
   const cells: [string, number][] = [
     ['지금 접속', stats.online],
     ['가입자', stats.users],
@@ -105,6 +111,7 @@ function Stats({ stats }: { stats: AdminStats | null }) {
       <table className="admin-table">
         <thead>
           <tr>
+            {nodes > 1 && <th>서버</th>}
             <th>번호</th>
             <th>연결</th>
             <th>지연</th>
@@ -114,7 +121,8 @@ function Stats({ stats }: { stats: AdminStats | null }) {
         </thead>
         <tbody>
           {stats.workers.map((w) => (
-            <tr key={w.slot} className={w.lagMs > 300 ? 'warn' : ''}>
+            <tr key={`${w.node}:${w.slot}`} className={w.lagMs > 300 ? 'warn' : ''}>
+              {nodes > 1 && <td>{w.node}</td>}
               <td>{w.slot}</td>
               <td>{w.sockets.toLocaleString('ko-KR')}</td>
               <td>{w.lagMs}ms</td>
@@ -194,11 +202,15 @@ function Reports({ onChange }: { onChange: () => void }) {
                   {m.kind === 'image' ? (
                     m.body ? (
                       <button onClick={() => openPhoto(m.body)}>
-                        <img src={m.body} alt="신고에 붙은 사진" loading="lazy" />
+                        <EvidencePhoto url={m.body} />
                       </button>
                     ) : (
                       <span className="muted">사진 (이미 지워짐)</span>
                     )
+                  ) : m.kind === 'voice' ? (
+                    m.body ? <VoiceBubble url={m.body} sec={0} mine={false} /> : <span className="muted">음성 (이미 지워짐)</span>
+                  ) : m.kind === 'deleted' ? (
+                    <span className="muted">보낸 사람이 지운 메시지</span>
                   ) : (
                     <span>{call ? callText(call, false) : m.body}</span>
                   )}
@@ -421,5 +433,47 @@ function Words() {
         ))}
       </ul>
     </>
+  );
+}
+
+function EvidencePhoto({ url }: { url: string }) {
+  const src = useMedia(url);
+  return src === 'error' ? <span className="muted">사진을 불러오지 못했어요</span> : src ? <img src={src} alt="신고에 붙은 사진" /> : null;
+}
+
+/** 사용자 화면에서 난 오류. 고친 뒤에 지우면 다시 났을 때 새로 올라온다 */
+function Errors({ onChange }: { onChange: () => void }) {
+  const [list, setList] = useState<AdminError[] | null>(null);
+  useEffect(() => {
+    ask<{ errors: AdminError[] }>('admin:errors').then((r) => setList(r.errors), fail);
+  }, []);
+  const clear = (id: number) =>
+    ask<{ errors: AdminError[] }>('admin:error-clear', { id }).then((r) => {
+      setList(r.errors);
+      onChange();
+    }, fail);
+
+  if (!list) return <p className="admin-empty">불러오는 중이에요</p>;
+  if (!list.length) return <p className="admin-empty">사용자 화면에서 난 오류가 없어요</p>;
+  return (
+    <ul className="error-list">
+      {list.map((e) => (
+        <li key={e.id}>
+          <details>
+            <summary>
+              <b>{e.message}</b>
+              <small>
+                {e.screen} 화면에서 {e.count.toLocaleString('ko-KR')}번, 마지막 {fmtDateTime(e.lastAt)}
+              </small>
+            </summary>
+            <pre>{e.stack || '위치 정보 없음'}</pre>
+            <p className="admin-meta">{e.agent}</p>
+          </details>
+          <button className="chip ghost" onClick={() => clear(e.id)}>
+            지우기
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }

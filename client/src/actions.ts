@@ -1,7 +1,8 @@
 // 사용자가 누른 동작들. 실패하면 이유를 알림 띠로 보여 준다.
-import type { InitPayload, Me, Message, PublicUser, ReportReason, Room } from '../../shared/types';
+import type { InitPayload, Me, NotifyPrefs, PublicUser, ReplyRef, ReportReason, Room, Visibility } from '../../shared/types';
 import * as st from './store';
-import { serverNow, toast, useStore } from './store';
+import { toast, useStore } from './store';
+import { clearOutbox, enqueue } from './outbox';
 import { ask, connectSocket, disconnectSocket, loadHistory } from './socket';
 import { resizePhoto } from './util';
 import { resendLocation, stopGeo } from './geo';
@@ -80,6 +81,7 @@ export async function logout() {
   }
   disconnectSocket();
   stopGeo();
+  clearOutbox();
   st.resetSession();
 }
 
@@ -99,48 +101,64 @@ export function enterRoom(roomId: string) {
   loadHistory(roomId);
 }
 
-let tempId = 0;
-
-export async function sendMessage(roomId: string, body: string) {
-  const me = useStore.getState().me;
-  if (!me) return;
-  const id = --tempId;
-  st.addMessage({ id, roomId, senderId: me.id, kind: 'text', body, createdAt: serverNow(), pending: true });
-  try {
-    const { message, room } = await ask<{ message: Message; room: Room }>('msg:send', { roomId, body });
-    st.addMessage(message, id);
-    st.upsertRoom(room);
-  } catch (e) {
-    st.dropMessage(roomId, id);
-    fail(e);
-  }
-}
+export const sendMessage = (roomId: string, body: string, replyTo?: ReplyRef) => enqueue(roomId, { kind: 'text', body, replyTo });
 
 /** 사진을 줄여서 보낸다. 보내는 동안에는 기기에 있는 사진을 흐리게 미리 보여 준다 */
-export async function sendPhoto(roomId: string, file: File) {
-  const me = useStore.getState().me;
-  if (!me) return;
-  let data: string;
+export async function sendPhoto(roomId: string, file: File, replyTo?: ReplyRef) {
   try {
-    data = await resizePhoto(file);
+    enqueue(roomId, { kind: 'image', body: await resizePhoto(file), replyTo });
   } catch (e) {
-    return fail(e);
-  }
-  const id = --tempId;
-  st.addMessage({ id, roomId, senderId: me.id, kind: 'image', body: data, createdAt: serverNow(), pending: true });
-  try {
-    const { message, room } = await ask<{ message: Message; room: Room }>('msg:send', { roomId, kind: 'image', data });
-    st.addMessage(message, id);
-    st.upsertRoom(room);
-  } catch (e) {
-    st.dropMessage(roomId, id);
     fail(e);
   }
 }
 
-export async function reportUser(user: PublicUser, reason: ReportReason, detail: string, alsoBlock: boolean): Promise<boolean> {
+export const sendVoice = (roomId: string, data: string, sec: number, replyTo?: ReplyRef) => enqueue(roomId, { kind: 'voice', body: data, sec, replyTo });
+
+export async function deleteMessage(id: number) {
   try {
-    await ask('report', { userId: user.id, reason, detail });
+    await ask('msg:delete', { id });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function react(id: number, emoji: string) {
+  try {
+    await ask('msg:react', { id, emoji });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function muteRoom(roomId: string, muted: boolean) {
+  try {
+    await ask('room:mute', { roomId, muted });
+    toast(muted ? '이 대화방의 알림을 껐어요' : '이 대화방의 알림을 켰어요');
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// ── 동네 단체 대화방
+
+async function enterGroup(event: 'group:create' | 'group:join', data: object): Promise<boolean> {
+  try {
+    const { room } = await ask<{ room: Room }>(event, data);
+    st.upsertRoom(room);
+    enterRoom(room.id);
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+}
+type Point = { lat: number; lng: number };
+export const createGroup = (title: string, at: Point) => enterGroup('group:create', { title, lat: at.lat, lng: at.lng });
+export const joinGroup = (roomId: string, at: Point) => enterGroup('group:join', { roomId, lat: at.lat, lng: at.lng });
+
+export async function reportUser(user: PublicUser, reason: ReportReason, detail: string, alsoBlock: boolean, roomId?: string): Promise<boolean> {
+  try {
+    await ask('report', { userId: user.id, reason, detail, roomId });
   } catch (e) {
     fail(e);
     return false;
@@ -198,12 +216,15 @@ export async function updateProfile(patch: {
   nickname?: string;
   bio?: string;
   avatar?: string | null;
-  shareLocation?: boolean;
+  tags?: string[];
+  status?: string;
+  visibility?: Visibility;
+  notify?: NotifyPrefs;
 }): Promise<boolean> {
   try {
     const { me } = await ask<{ me: Me }>('profile:update', patch);
     useStore.setState({ me });
-    if (patch.shareLocation) resendLocation();
+    if (patch.visibility && patch.visibility !== 'none') resendLocation();
     return true;
   } catch (e) {
     fail(e);
@@ -221,5 +242,6 @@ export async function deleteAccount() {
   await releaseDevice();
   disconnectSocket();
   stopGeo();
+  clearOutbox();
   st.resetSession();
 }

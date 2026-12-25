@@ -1333,7 +1333,7 @@ button:disabled {
   font-size: 15px;
 }
 
-.profile-bio.empty {
+.profile-bio.blank {
   color: var(--ink-3);
 }
 
@@ -2768,4 +2768,828 @@ button:disabled {
   padding: 4px 8px;
   color: var(--ink-3);
   font-size: 12.5px;
+}
+
+/* ───────── 지도 위의 단추 줄: 공개 범위, 내 주변, 관심사 */
+
+.map-chips {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.map-chips button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 36px;
+  padding: 0 13px 0 10px;
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: 0 3px 12px rgba(60, 35, 140, 0.16);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.map-chips button:active {
+  background: var(--v-50);
+}
+
+.map-chips .on {
+  background: var(--v-600);
+  color: #fff;
+}
+
+/* ───────── 아래에서 올라오는 창의 공통 모양 */
+
+.sheet-title {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+}
+
+.sheet-note {
+  margin: 4px 0 14px;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.sheet-empty {
+  padding: 9vh 12px;
+  color: var(--ink-3);
+  font-size: 14px;
+  text-align: center;
+}
+
+.sheet.tall {
+  display: flex;
+  flex-direction: column;
+  max-height: 82%;
+}
+
+.sheet.tall .sheet-scroll {
+  flex: 1;
+  min-height: min(46vh, 340px);
+  margin: 0 -20px;
+  padding: 0 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.sheet.tall .seg {
+  flex: none;
+  margin-bottom: 10px;
+}
+
+.sheet.tall > .btn {
+  flex: none;
+  margin-top: 12px;
+}
+
+.sheet-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.sheet .row-side.distance {
+  color: var(--v-600);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.row-preview.here {
+  color: var(--mint);
+}
+
+.filter-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.filter-note .link {
+  flex: none;
+  font-size: 13px;
+}
+
+.new-group {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.new-group input {
+  flex: 1;
+  min-width: 0;
+  height: 46px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--v-50);
+  font-size: 16px;
+  outline: 0;
+}
+
+.new-group input:focus {
+  border-color: var(--v-400);
+}
+
+.new-group .btn {
+  flex: none;
+  height: 46px;
+  padding: 0 18px;
+  font-size: 15px;
+}
+
+.new-group + .sheet-note {
+  margin: 6px 2px 8px;
+  font-size: 12px;
+}
+
+/* ───────── 위치 공개 범위 */
+
+.picks {
+  display: grid;
+  gap: 8px;
+}
+
+.picks button {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 12px 14px;
+  border: 1.5px solid var(--line);
+  border-radius: 16px;
+  color: var(--ink-3);
+  text-align: left;
+}
+
+.picks svg {
+  flex: none;
+}
+
+.picks span {
+  flex: 1;
+  min-width: 0;
+}
+
+.picks b {
+  display: block;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.picks small {
+  display: block;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.picks i {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 2px solid var(--v-200);
+  border-radius: 50%;
+}
+
+.picks .on {
+  border-color: var(--v-500);
+  background: var(--v-50);
+  color: var(--v-600);
+}
+
+.picks .on small {
+  color: var(--ink-2);
+}
+
+.picks .on i {
+  border: 6px solid var(--v-500);
+}
+
+.visibility-card h2 {
+  margin-bottom: 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* ───────── 관심사와 상태 */
+
+.tag-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tag-picker button {
+  height: 34px;
+  padding: 0 13px;
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13.5px;
+}
+
+.tag-picker .on {
+  border-color: var(--v-500);
+  background: var(--v-500);
+  color: #fff;
+  font-weight: 600;
+}
+
+.tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+  margin: -10px 0 18px;
+}
+
+.tag-list li {
+  padding: 3px 10px;
+  border-radius: 12px;
+  background: var(--v-100);
+  color: var(--v-700);
+  font-size: 12.5px;
+}
+
+.status-bubble {
+  position: relative;
+  max-width: 88%;
+  margin-top: 12px;
+  padding: 7px 14px;
+  border-radius: 16px;
+  background: var(--v-100);
+  color: var(--v-700);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.status-bubble::before {
+  content: '';
+  position: absolute;
+  top: -4px;
+  left: calc(50% - 5px);
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: inherit;
+  transform: rotate(45deg);
+}
+
+.field > small {
+  display: block;
+  margin-top: 5px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.switches .switch-row + .switch-row {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.quiet-times span {
+  flex: none;
+}
+
+.quiet-times {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+
+.quiet-times input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--v-50);
+  font-size: 16px;
+}
+
+.devices-entry b {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* ───────── 목록과 얼굴에 더한 것 */
+
+.avatar.square .avatar-face {
+  border-radius: 32%;
+}
+
+.row-main b svg,
+.room-peer b svg {
+  margin-left: 5px;
+  color: var(--ink-3);
+  vertical-align: -2px;
+}
+
+.row-main .count {
+  margin-left: 5px;
+  color: var(--ink-3);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.row-preview .failed {
+  color: var(--rose);
+  font-style: normal;
+}
+
+.badge.quiet {
+  background: var(--ink-3);
+}
+
+/* ───────── 대화방에 더한 것 */
+
+.room-list {
+  /* 위에 지난 대화가 붙을 때의 자리는 화면 코드가 직접 맞춘다 */
+  overflow-anchor: none;
+}
+
+.room-notice {
+  margin: 12px 0 4px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.msg-name {
+  margin: 12px 0 0 40px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.msg-name + .msg.first {
+  margin-top: 3px;
+}
+
+/* 말풍선 묶음: 답장 인용, 말풍선, 공감이 세로로 선다 */
+.msg-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: 74%;
+  -webkit-touch-callout: none;
+}
+
+.msg.mine .msg-body {
+  align-items: flex-end;
+}
+
+.msg-body .bubble,
+.msg-body .photo-bubble {
+  max-width: 100%;
+}
+
+@media (pointer: coarse) {
+  /* 길게 눌러 메뉴를 여는 동안 글자가 선택되지 않게. 복사는 메뉴에 있다 */
+  .msg-body {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+.bubble a {
+  color: var(--v-600);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.msg.mine .bubble a {
+  color: inherit;
+}
+
+.bubble.deleted,
+.msg.mine .bubble.deleted,
+:root[data-theme='dark'] .msg.mine .bubble.deleted {
+  border: 1px dashed var(--line);
+  background: none;
+  color: var(--ink-3);
+  font-size: 13.5px;
+}
+
+.quote {
+  max-width: 100%;
+  margin-bottom: 3px;
+  padding: 6px 12px;
+  border-radius: 14px;
+  background: var(--v-100);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.quote b,
+.quote span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quote b {
+  color: var(--v-700);
+  font-weight: 600;
+}
+
+.reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  z-index: 1;
+  margin: -5px 6px 2px;
+}
+
+.reactions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 25px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.reactions button span {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.reactions [aria-pressed='true'] {
+  border-color: var(--v-400);
+  background: var(--v-100);
+  color: var(--v-700);
+}
+
+.msg-more {
+  position: absolute;
+  top: 6px;
+  left: calc(100% + 4px);
+  display: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  color: var(--ink-3);
+}
+
+.msg.mine .msg-more {
+  right: calc(100% + 4px);
+  left: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .msg-more {
+    display: grid;
+    place-items: center;
+    opacity: 0;
+  }
+
+  .msg:hover .msg-more,
+  .msg-more:focus-visible {
+    opacity: 1;
+  }
+}
+
+.msg.flash .bubble,
+.msg.flash .photo-bubble {
+  animation: flash 1.2s;
+}
+
+@keyframes flash {
+  25% {
+    box-shadow: 0 0 0 5px var(--v-300);
+  }
+}
+
+.msg.failed .bubble,
+.msg.failed .photo-bubble {
+  opacity: 0.6;
+}
+
+.msg-failed {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-bottom: 6px;
+  color: var(--rose);
+  font-size: 12px;
+}
+
+.msg-failed button {
+  font-weight: 600;
+}
+
+.msg-failed button + button {
+  color: var(--ink-3);
+}
+
+.msg-why {
+  margin-top: 2px;
+  color: var(--rose);
+  font-size: 11.5px;
+  text-align: right;
+}
+
+.photo-wait {
+  display: block;
+  width: 180px;
+  height: 135px;
+  background: var(--v-100);
+}
+
+.bubble.voice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px 7px 7px;
+}
+
+.bubble.voice button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--v-500);
+  color: #fff;
+}
+
+.bubble.voice button:disabled {
+  opacity: 0.5;
+}
+
+.msg.mine .bubble.voice button {
+  background: #fff;
+  color: #5b3dd6;
+}
+
+.voice-line {
+  overflow: hidden;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--v-200);
+}
+
+.voice-line i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--v-500);
+  transform-origin: left;
+}
+
+.msg.mine .voice-line {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.msg.mine .voice-line i {
+  background: #fff;
+}
+
+.bubble.voice time {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.reply-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.reply-bar > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.reply-bar b,
+.reply-bar small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-bar b {
+  color: var(--v-600);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.reply-bar small {
+  color: var(--ink-3);
+  font-size: 12.5px;
+}
+
+.reply-bar + .composer,
+.reply-bar + .recorder {
+  border-top: 0;
+}
+
+.send.mic {
+  background: var(--v-100);
+  color: var(--v-600);
+}
+
+.recorder {
+  align-items: center;
+}
+
+.recorder .tool {
+  width: 44px;
+  margin: 0;
+}
+
+.rec-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 44px;
+  padding: 0 16px;
+  border-radius: 22px;
+  background: var(--v-50);
+  color: var(--ink-2);
+}
+
+.rec-state time {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.rec-state.on time {
+  color: var(--rose);
+}
+
+.rec-state small {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 12.5px;
+}
+
+.rec-level {
+  flex: 1;
+  overflow: hidden;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--v-200);
+}
+
+.rec-level span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--rose);
+  transform: scaleX(0.04);
+  transform-origin: left;
+}
+
+.react-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.react-row button {
+  height: 52px;
+  border-radius: 16px;
+  font-size: 29px;
+  line-height: 1;
+}
+
+.react-row button:active,
+.react-row [aria-pressed='true'] {
+  background: var(--v-100);
+}
+
+.sheet-menu button {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  width: 100%;
+  height: 52px;
+  border-top: 1px solid var(--line);
+  font-size: 16px;
+  text-align: left;
+}
+
+.sheet-menu svg {
+  color: var(--ink-3);
+}
+
+.sheet-menu .danger,
+.sheet-menu .danger svg {
+  color: var(--rose);
+}
+
+.viewer > p {
+  color: #fff;
+}
+
+/* 뒤쪽 카메라는 거울처럼 뒤집지 않는다 */
+.call-local.rear {
+  transform: none;
+}
+
+.call-btn:disabled {
+  opacity: 0.4;
+}
+
+.call-actions:has(> :nth-child(4)) {
+  gap: 12px;
+}
+
+.splash.broken {
+  padding: 0 32px;
+  gap: 10px;
+  text-align: center;
+}
+
+.splash.broken h2 {
+  color: var(--ink);
+  font-size: 19px;
+}
+
+.splash.broken .btn {
+  margin-top: 10px;
+}
+
+/* ───────── 운영자: 화면 오류 */
+
+.error-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.error-list details {
+  flex: 1;
+  min-width: 0;
+}
+
+.error-list summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.error-list b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.error-list small {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.error-list pre {
+  overflow-x: auto;
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--v-50);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
 }

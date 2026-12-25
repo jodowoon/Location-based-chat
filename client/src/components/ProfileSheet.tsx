@@ -3,9 +3,10 @@ import { blockUser, removeFriend, startChat } from '../actions';
 import { startCall } from '../call';
 import { IconChat, IconPhone, IconVideo } from '../icons';
 import { ask } from '../socket';
-import { canCallOf, closeProfile, confirmDialog, friendStateOf, openReport, serverNow, updateUser, useStore } from '../store';
+import { canCallOf, closeProfile, confirmDialog, friendStateOf, openReport, serverNow, statusOf, updateUser, useStore } from '../store';
 import { fmtAgo } from '../util';
 import Avatar from './Avatar';
+import { TagList } from './Tags';
 
 export default function ProfileSheet() {
   const user = useStore((s) => s.profile);
@@ -50,7 +51,9 @@ export default function ProfileSheet() {
           {friendState === 'friends' && <span className="tag">친구</span>}
         </h2>
         <p className={`profile-status${status?.online ? ' on' : ''}`}>{statusText}</p>
-        <p className={`profile-bio${user.bio ? '' : ' empty'}`}>{user.bio || '아직 소개를 쓰지 않았어요'}</p>
+        {statusOf(user) && <p className="status-bubble">{statusOf(user)}</p>}
+        <p className={`profile-bio${user.bio ? '' : ' blank'}`}>{user.bio || (statusOf(user) ? '' : '아직 소개를 쓰지 않았어요')}</p>
+        <TagList tags={user.tags} />
 
         <button className="btn primary wide" onClick={() => startChat(user)}>
           <IconChat size={20} /> 대화하기

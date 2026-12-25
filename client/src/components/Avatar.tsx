@@ -8,9 +8,11 @@ interface Props {
   online?: boolean;
   /** 0~1. 주면 둘레에 남은 시간 고리를 그린다 (대화방이 사라지기까지) */
   ring?: number;
+  /** 단체방은 사람과 구분되게 네모난 얼굴 */
+  square?: boolean;
 }
 
-export default function Avatar({ user, size = 48, online, ring }: Props) {
+export default function Avatar({ user, size = 48, online, ring, square }: Props) {
   const pad = ring === undefined ? 0 : 4;
   const outer = size + pad * 2;
   const r = outer / 2 - 1.5;
@@ -18,7 +20,7 @@ export default function Avatar({ user, size = 48, online, ring }: Props) {
   const frac = Math.max(0, Math.min(1, ring ?? 0));
 
   return (
-    <span className="avatar" style={{ width: outer, height: outer, '--h': tint(user.id) } as CSSProperties}>
+    <span className={`avatar${square ? ' square' : ''}`} style={{ width: outer, height: outer, '--h': tint(user.id) } as CSSProperties}>
       {ring !== undefined && (
         <svg className={`avatar-ring${frac < 1 / 24 ? ' low' : ''}`} width={outer} height={outer} aria-hidden="true">
           <circle className="track" cx={outer / 2} cy={outer / 2} r={r} />

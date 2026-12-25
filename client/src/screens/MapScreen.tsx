@@ -3,9 +3,10 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { PROFILE_MIN_ZOOM, USERS_MIN_ZOOM, type Cluster, type MapDelta, type PublicUser } from '../../../shared/types';
 import { retryGeo } from '../geo';
-import { IconClose, IconLocate, IconMinus, IconPlus, IconSearch } from '../icons';
+import { VISIBILITY } from '../components/Visibility';
+import { IconClose, IconList, IconLocate, IconMinus, IconPlus, IconSearch, IconTag } from '../icons';
 import { getSocket } from '../socket';
-import { openProfile, toast, useStore } from '../store';
+import { openProfile, openSheet, statusOf, toast, useStore } from '../store';
 import { initial, tint } from '../util';
 
 // 지도 그림은 열쇠 없이 쓸 수 있는 OpenStreetMap 기본 지도. 정식 출시 때는 유료 지도 공급자로 바꾼다(.env 의 VITE_TILE_URL).
@@ -39,7 +40,9 @@ const esc = (s: string) =>
 
 function pinIcon(u: PublicUser, on: boolean): L.DivIcon {
   const face = u.avatar ? `<img src="${esc(u.avatar)}" alt="" draggable="false">` : esc(initial(u.nickname));
-  const bio = u.bio ? `<i>${esc(u.bio)}</i>` : '';
+  // 지금 상태를 적어 두었으면 소개 대신 보여 준다
+  const line = statusOf(u) || u.bio;
+  const bio = line ? `<i>${esc(line)}</i>` : '';
   return L.divIcon({
     className: 'pin-wrap',
     iconSize: [46, 46],
@@ -68,7 +71,8 @@ export default function MapScreen({ active }: { active: boolean }) {
   const [zoom, setZoom] = useState(16);
   const myPos = useStore((s) => s.myPos);
   const geoError = useStore((s) => s.geoError);
-  const sharing = useStore((s) => s.me?.shareLocation ?? true);
+  const visibility = useStore((s) => s.me?.visibility ?? 'all');
+  const tagFilter = useStore((s) => s.tagFilter);
   const connected = useStore((s) => s.connected);
 
   // ── 지도와 실시간 표시
@@ -204,6 +208,7 @@ export default function MapScreen({ active }: { active: boolean }) {
           n: b.getNorth(),
           e: b.getEast(),
           zoom: Math.floor(map.getZoom()),
+          tags: useStore.getState().tagFilter,
         });
       }, 120);
     };
@@ -233,6 +238,8 @@ export default function MapScreen({ active }: { active: boolean }) {
     map.on('zoomend', onZoom);
     onZoom();
     report();
+    // 관심사 거르기를 바꾸면 보던 자리를 다시 받는다
+    const unfilter = useStore.subscribe((s, was) => s.tagFilter !== was.tagFilter && report());
 
     // 소켓은 로그인 직후 만들어지므로 이 화면이 뜰 때는 이미 있다
     const socket = getSocket();
@@ -241,6 +248,7 @@ export default function MapScreen({ active }: { active: boolean }) {
     socket?.on('init', report);
 
     return () => {
+      unfilter();
       socket?.off('map:delta', onDelta);
       socket?.off('map:clusters', onClusters);
       socket?.off('init', report);
@@ -340,14 +348,16 @@ export default function MapScreen({ active }: { active: boolean }) {
     inputRef.current?.blur();
   };
 
+  const shown = VISIBILITY.find((v) => v.id === visibility)!;
+  const nobody = tagFilter.length ? '고른 관심사를 가진 사람이 이곳에 없어요' : null;
   const hint = !connected
     ? '다시 연결하는 중이에요'
     : mode === 'clusters'
       ? nearby
         ? '확대하면 대화할 수 있는 사람들이 보여요'
-        : '이 지역에는 지금 접속한 사람이 없어요'
+        : (nobody ?? '이 지역에는 지금 접속한 사람이 없어요')
       : nearby === 0
-        ? '이 근처에는 지금 접속한 사람이 없어요'
+        ? (nobody ?? '이 근처에는 지금 접속한 사람이 없어요')
         : zoom >= PROFILE_MIN_ZOOM
           ? `근처에 ${nearby}명 · 눌러서 말을 걸어 보세요`
           : `${nearby}명 · 더 확대하면 프로필이 보여요`;
@@ -395,6 +405,17 @@ export default function MapScreen({ active }: { active: boolean }) {
             ))}
           </ul>
         )}
+        <div className="map-chips">
+          <button className={visibility === 'all' ? '' : 'on'} onClick={() => openSheet('visibility')}>
+            <shown.Icon size={17} /> {shown.short}
+          </button>
+          <button onClick={() => openSheet('people')}>
+            <IconList size={17} /> 내 주변
+          </button>
+          <button className={tagFilter.length ? 'on' : ''} onClick={() => openSheet('tags')}>
+            <IconTag size={17} /> {tagFilter.length === 1 ? tagFilter[0] : tagFilter.length ? `관심사 ${tagFilter.length}` : '관심사'}
+          </button>
+        </div>
         {geoError && (
           <div className="map-banner">
             <span>
@@ -405,7 +426,6 @@ export default function MapScreen({ active }: { active: boolean }) {
             <button onClick={retryGeo}>다시 시도</button>
           </div>
         )}
-        {!geoError && !sharing && <div className="map-banner">내 위치 공유가 꺼져 있어 다른 사람에게 보이지 않아요</div>}
       </div>
 
       <div className="map-controls">

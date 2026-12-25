@@ -1,7 +1,7 @@
 import { acceptFriend, declineFriend, startChat } from '../actions';
 import Avatar from '../components/Avatar';
 import { IconChat } from '../icons';
-import { openProfile, setTab, useStore } from '../store';
+import { openProfile, setTab, statusOf, useStore } from '../store';
 
 export default function FriendsScreen() {
   const friends = useStore((s) => s.friends);
@@ -64,7 +64,7 @@ export default function FriendsScreen() {
                   <Avatar user={f} size={48} online={!!online[f.id]} />
                   <span className="row-main">
                     <b>{f.nickname}</b>
-                    <span className={`row-preview${f.bio ? '' : ' muted'}`}>{f.bio || (online[f.id] ? '접속 중' : '소개가 없어요')}</span>
+                    <span className={`row-preview${statusOf(f) || f.bio ? '' : ' muted'}`}>{statusOf(f) || f.bio || (online[f.id] ? '접속 중' : '소개가 없어요')}</span>
                   </span>
                 </button>
                 <button className="icon-btn tint" aria-label={`${f.nickname}님과 대화하기`} onClick={() => startChat(f)}>

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { acceptCall, getLocalStream, getRemoteStream, hangup, toggleCamera, toggleMute } from '../call';
-import { IconHangup, IconMic, IconMicOff, IconPhone, IconVideo, IconVideoOff } from '../icons';
+import { acceptCall, flipCamera, getLocalStream, getRemoteStream, hangup, toggleCamera, toggleMute } from '../call';
+import { IconFlip, IconHangup, IconMic, IconMicOff, IconPhone, IconVideo, IconVideoOff } from '../icons';
 import { useStore } from '../store';
 import { fmtDuration } from '../util';
 import Avatar from './Avatar';
@@ -37,7 +37,11 @@ export default function CallOverlay() {
       ? `${kindLabel}가 왔어요`
       : call.phase === 'outgoing'
         ? '상대가 수락하기를 기다리는 중'
-        : call.phase === 'connecting'
+        : call.link === 'me'
+          ? '다시 연결하는 중'
+          : call.link === 'peer'
+            ? '상대가 다시 연결하는 중'
+            : call.phase === 'connecting'
           ? '연결하는 중'
           : fmtDuration((Date.now() - (call.startedAt ?? Date.now())) / 1000);
   const showRemoteVideo = video && call.phase === 'active';
@@ -47,7 +51,7 @@ export default function CallOverlay() {
       {video && <video ref={remoteVideo} className="call-remote" autoPlay playsInline style={{ opacity: showRemoteVideo ? 1 : 0 }} />}
       {!video && <audio ref={remoteAudio} autoPlay />}
       {video && call.phase !== 'incoming' && (
-        <video ref={localVideo} className={`call-local${call.camOff ? ' off' : ''}`} autoPlay playsInline muted />
+        <video ref={localVideo} className={`call-local${call.camOff ? ' off' : ''}${call.facing === 'environment' ? ' rear' : ''}`} autoPlay playsInline muted />
       )}
 
       <div className={`call-who${showRemoteVideo ? ' compact' : ''}`}>
@@ -81,6 +85,12 @@ export default function CallOverlay() {
             <button className={`call-btn plain${call.camOff ? ' active' : ''}`} onClick={toggleCamera} aria-pressed={call.camOff}>
               {call.camOff ? <IconVideoOff size={26} /> : <IconVideo size={26} />}
               <span>{call.camOff ? '카메라 켜기' : '카메라 끄기'}</span>
+            </button>
+          )}
+          {video && call.canFlip && (
+            <button className="call-btn plain" onClick={flipCamera} disabled={call.camOff}>
+              <IconFlip size={26} />
+              <span>카메라 전환</span>
             </button>
           )}
           <button className="call-btn decline" onClick={hangup}>

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import type { CallKind, Friend, IceServer, InitPayload, MapTiles, Me, Message, PublicUser, Room, Suspended } from '../../shared/types';
+import type { CallKind, Friend, IceServer, InitPayload, MapTiles, Me, Message, PublicUser, Room, RoomPatch, Suspended } from '../../shared/types';
 import type { LegalDocId } from './legalIndex';
+import { forgetAllMedia, forgetMedia } from './media';
 
 export type Tab = 'map' | 'chats' | 'friends' | 'me';
 
@@ -12,6 +13,12 @@ export interface CallState {
   startedAt: number | null;
   muted: boolean;
   camOff: boolean;
+  /** 어느 쪽 카메라를 쓰고 있나 */
+  facing: 'user' | 'environment';
+  /** 카메라가 둘 이상이라 바꿀 수 있다 */
+  canFlip: boolean;
+  /** 통화 중 연결이 흔들렸다. me: 내 쪽이 끊겨 다시 잇는 중, peer: 상대 쪽이 끊겨 기다리는 중 */
+  link: 'ok' | 'me' | 'peer';
   /** 영상·소리 줄기가 바뀔 때마다 올라간다 */
   streamVer: number;
 }
@@ -33,8 +40,23 @@ export interface Dialog {
   onConfirm: () => void;
 }
 
-/** 아직 서버 답을 받지 못한 내 대화는 id 가 음수다 */
-export type LocalMessage = Message & { pending?: boolean };
+/** 아직 서버에 올라가지 않은 내 메시지 (id 는 음수). 연결이 끊기거나 앱을 닫아도 남아 있다가 다시 보낸다 */
+export interface Unsent extends Message {
+  clientId: string;
+  state: 'sending' | 'failed';
+  /** 왜 못 보냈는지 */
+  why?: string;
+}
+export type AnyMessage = Message & Partial<Pick<Unsent, 'state' | 'why'>>;
+
+export interface Typing {
+  until: number;
+  userId: string;
+  name: string;
+}
+
+/** 아래에서 올라오는 창 가운데 지금 열린 것 */
+export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | null;
 
 export type Theme = 'system' | 'light' | 'dark';
 
@@ -60,8 +82,13 @@ interface State {
   suspended: Suspended | null;
 
   rooms: Record<string, Room>;
-  messages: Record<string, LocalMessage[]>;
-  typing: Record<string, number>;
+  messages: Record<string, Message[]>;
+  /** 위로 더 불러올 지난 대화가 있는 방 */
+  more: Record<string, boolean>;
+  unsent: Unsent[];
+  typing: Record<string, Typing>;
+  /** 단체방에서 만난 사람들 */
+  people: Record<string, PublicUser>;
   friends: Record<string, Friend>;
   requestsIn: PublicUser[];
   requestsOut: string[];
@@ -76,8 +103,11 @@ interface State {
   dialog: Dialog | null;
   /** 읽고 있는 약관 */
   legalDoc: LegalDocId | null;
-  /** 신고하려는 상대 */
-  reporting: PublicUser | null;
+  /** 신고하려는 상대. roomId 는 단체방에서 신고할 때만 */
+  reporting: { user: PublicUser; roomId?: string } | null;
+  sheet: Sheet;
+  /** 지도와 주변 목록에서 보려는 관심사. 비어 있으면 모두 */
+  tagFilter: string[];
   /** 크게 보고 있는 사진 */
   photo: string | null;
   adminOpen: boolean;
@@ -129,7 +159,10 @@ export const useStore = create<State>()(() => ({
   suspended: null,
   rooms: {},
   messages: {},
+  more: {},
+  unsent: [],
   typing: {},
+  people: {},
   friends: {},
   requestsIn: [],
   requestsOut: [],
@@ -143,6 +176,8 @@ export const useStore = create<State>()(() => ({
   dialog: null,
   legalDoc: null,
   reporting: null,
+  sheet: null,
+  tagFilter: [],
   photo: null,
   adminOpen: false,
   myPos: null,
@@ -164,12 +199,17 @@ export function setToken(token: string | null) {
 
 export function resetSession() {
   setToken(null);
+  forgetAllMedia();
   set({
     me: null,
     ready: false,
     connected: false,
     rooms: {},
     messages: {},
+    more: {},
+    unsent: [],
+    typing: {},
+    people: {},
     friends: {},
     requestsIn: [],
     requestsOut: [],
@@ -181,6 +221,8 @@ export function resetSession() {
     call: null,
     dialog: null,
     reporting: null,
+    sheet: null,
+    tagFilter: [],
     photo: null,
     adminOpen: false,
   });
@@ -208,9 +250,16 @@ export const closeDialog = () => set({ dialog: null });
 export const setTab = (tab: Tab) => set({ tab });
 export const openProfile = (profile: PublicUser) => set({ profile });
 export const closeProfile = () => set({ profile: null });
-export const openRoom = (openRoomId: string) => set({ openRoomId, profile: null });
+export const openRoom = (openRoomId: string) => set({ openRoomId, profile: null, sheet: null });
+export const openSheet = (sheet: Sheet) => set({ sheet });
+export const setTagFilter = (tagFilter: string[]) => set({ tagFilter });
 export const openLegal = (legalDoc: LegalDocId | null) => set({ legalDoc });
-export const openReport = (reporting: PublicUser | null) => set({ reporting, profile: null });
+/** 단체방을 보고 있을 때 신고하면 그 방에서 한 말이 함께 전달된다 */
+export const openReport = (user: PublicUser | null) =>
+  set((s) => {
+    const room = s.openRoomId ? s.rooms[s.openRoomId] : undefined;
+    return { reporting: user && { user, ...(room?.kind === 'group' ? { roomId: room.id } : {}) }, profile: null };
+  });
 export const openPhoto = (photo: string | null) => set({ photo });
 export const openAdmin = (adminOpen: boolean) => set({ adminOpen });
 export const closeRoom = () => set({ openRoomId: null });
@@ -234,6 +283,7 @@ export function applyInit(p: InitPayload) {
     rooms,
     // 다시 접속했을 때 사라진 방의 대화는 버린다
     messages: Object.fromEntries(Object.entries(s.messages).filter(([id]) => rooms[id])),
+    unsent: s.unsent.filter((m) => rooms[m.roomId]),
     friends: Object.fromEntries(p.friends.map((f) => [f.id, f])),
     requestsIn: p.requestsIn,
     requestsOut: p.requestsOut,
@@ -241,6 +291,15 @@ export function applyInit(p: InitPayload) {
     online,
     openRoomId: s.openRoomId && rooms[s.openRoomId] ? s.openRoomId : null,
   }));
+}
+
+/** 단체방에 온 메시지: 방 전체를 다시 받지 않고 바뀐 것만 받는다. 안 읽은 개수는 여기서 센다 */
+export function applyPatch({ id, ...patch }: RoomPatch, countUnread: boolean) {
+  set((s) => {
+    const room = s.rooms[id];
+    if (!room) return s;
+    return { rooms: { ...s.rooms, [id]: { ...room, ...patch, unread: countUnread ? room.unread + 1 : room.unread } } };
+  });
 }
 
 export function upsertRoom(room: Room) {
@@ -252,36 +311,107 @@ export function patchRoom(roomId: string, patch: Partial<Room>) {
 }
 
 export function removeRoom(roomId: string) {
+  forgetMedia(get().messages[roomId]);
   set((s) => {
     const { [roomId]: _r, ...rooms } = s.rooms;
     const { [roomId]: _m, ...messages } = s.messages;
-    return { rooms, messages, openRoomId: s.openRoomId === roomId ? null : s.openRoomId };
+    const open = s.openRoomId === roomId;
+    return {
+      rooms,
+      messages,
+      unsent: s.unsent.filter((m) => m.roomId !== roomId),
+      openRoomId: open ? null : s.openRoomId,
+      sheet: open && s.sheet === 'members' ? null : s.sheet,
+    };
   });
 }
 
-export function setMessages(roomId: string, list: Message[]) {
+/** 가장 최근 쪽을 새로 받았다. 이미 올라간 것이 밝혀진 메시지는 보내는 목록에서 뺀다 */
+export function setMessages(roomId: string, list: Message[], more: boolean) {
+  const landed = new Set(list.map((m) => m.clientId).filter(Boolean));
+  set((s) => ({
+    messages: { ...s.messages, [roomId]: list },
+    more: { ...s.more, [roomId]: more },
+    unsent: s.unsent.filter((m) => !landed.has(m.clientId)),
+  }));
+}
+
+/** 위로 올려 더 불러온 지난 대화 */
+export function prependMessages(roomId: string, list: Message[], more: boolean) {
   set((s) => {
-    const pending = (s.messages[roomId] ?? []).filter((m) => m.pending);
-    return { messages: { ...s.messages, [roomId]: [...list, ...pending] } };
+    const cur = s.messages[roomId] ?? [];
+    const have = new Set(cur.map((m) => m.id));
+    return { messages: { ...s.messages, [roomId]: [...list.filter((m) => !have.has(m.id)), ...cur] }, more: { ...s.more, [roomId]: more } };
   });
 }
 
-export function addMessage(m: LocalMessage, replaceId?: number) {
+/** 번호 차례를 지켜 끼워 넣는다 (내가 보낸 것의 답과 상대의 메시지는 앞뒤가 바뀌어 올 수 있다) */
+export function addMessage(m: Message) {
   set((s) => {
+    const unsent = m.clientId ? s.unsent.filter((x) => x.clientId !== m.clientId) : s.unsent;
     const cur = s.messages[m.roomId];
-    if (!cur) return s; // 아직 열어 본 적 없는 방이면 열 때 통째로 받는다
-    const rest = replaceId === undefined ? cur : cur.filter((x) => x.id !== replaceId);
-    if (rest.some((x) => x.id === m.id)) return { messages: { ...s.messages, [m.roomId]: rest } };
-    return { messages: { ...s.messages, [m.roomId]: [...rest, m] } };
+    if (!cur || cur.some((x) => x.id === m.id)) return { unsent }; // 아직 열어 본 적 없는 방이면 열 때 통째로 받는다
+    let at = cur.length;
+    while (at > 0 && cur[at - 1].id > m.id) at--;
+    return { unsent, messages: { ...s.messages, [m.roomId]: [...cur.slice(0, at), m, ...cur.slice(at)] } };
   });
 }
 
-export function dropMessage(roomId: string, id: number) {
-  set((s) => ({ messages: { ...s.messages, [roomId]: (s.messages[roomId] ?? []).filter((m) => m.id !== id) } }));
+export function dropUnsent(clientId: string) {
+  set((s) => ({ unsent: s.unsent.filter((m) => m.clientId !== clientId) }));
 }
 
-export function setTyping(roomId: string, until: number) {
-  set((s) => ({ typing: { ...s.typing, [roomId]: until } }));
+export function patchMessage(roomId: string, id: number, patch: Partial<Message>) {
+  set((s) => {
+    const cur = s.messages[roomId];
+    return cur ? { messages: { ...s.messages, [roomId]: cur.map((m) => (m.id === id ? { ...m, ...patch } : m)) } } : s;
+  });
+}
+
+/** 보낸 사람이 지웠다. 그 메시지에 달린 답장 속의 글도 함께 가린다 */
+export function eraseMessage(roomId: string, id: number, unread?: number) {
+  const cur = get().messages[roomId];
+  forgetMedia(cur?.filter((m) => m.id === id));
+  set((s) => {
+    const room = s.rooms[roomId];
+    const erased = { kind: 'deleted' as const, body: '', sec: undefined, reactions: undefined, replyTo: undefined };
+    return {
+      ...(cur
+        ? {
+            messages: {
+              ...s.messages,
+              [roomId]: cur.map((m) =>
+                m.id === id ? { ...m, ...erased } : m.replyTo?.id === id ? { ...m, replyTo: { ...m.replyTo, kind: 'deleted' as const, body: '' } } : m,
+              ),
+            },
+          }
+        : {}),
+      ...(room
+        ? {
+            rooms: {
+              ...s.rooms,
+              [roomId]: {
+                ...room,
+                unread: unread ?? room.unread,
+                lastMessage: room.lastMessage?.id === id ? { ...room.lastMessage, ...erased } : room.lastMessage,
+              },
+            },
+          }
+        : {}),
+    };
+  });
+}
+
+export function setTyping(roomId: string, typing: Typing) {
+  set((s) => ({ typing: { ...s.typing, [roomId]: typing } }));
+}
+
+export function clearTyping(roomId: string, userId: string) {
+  set((s) => (s.typing[roomId]?.userId === userId ? { typing: { ...s.typing, [roomId]: { ...s.typing[roomId], until: 0 } } } : s));
+}
+
+export function meet(users: PublicUser[]) {
+  if (users.length) set((s) => ({ people: { ...s.people, ...Object.fromEntries(users.map((u) => [u.id, u])) } }));
 }
 
 export function setOnline(id: string, on: boolean) {
@@ -322,9 +452,10 @@ export function clearRequest(userId: string) {
 export function updateUser(u: PublicUser) {
   set((s) => {
     const rooms = { ...s.rooms };
-    for (const r of Object.values(rooms)) if (r.peer.id === u.id) rooms[r.id] = { ...r, peer: u };
+    for (const r of Object.values(rooms)) if (r.peer?.id === u.id) rooms[r.id] = { ...r, peer: u };
     return {
       rooms,
+      people: s.people[u.id] ? { ...s.people, [u.id]: u } : s.people,
       friends: s.friends[u.id] ? { ...s.friends, [u.id]: { ...s.friends[u.id], ...u } } : s.friends,
       requestsIn: s.requestsIn.map((x) => (x.id === u.id ? u : x)),
       profile: s.profile?.id === u.id ? u : s.profile,
@@ -333,18 +464,33 @@ export function updateUser(u: PublicUser) {
 }
 
 export function forgetUser(userId: string) {
-  for (const r of Object.values(get().rooms)) if (r.peer.id === userId) removeRoom(r.id);
+  for (const r of Object.values(get().rooms)) if (r.peer?.id === userId) removeRoom(r.id);
+  hideFromGroups([userId]);
   removeFriend(userId);
   clearRequest(userId);
   set((s) => ({ profile: s.profile?.id === userId ? null : s.profile }));
 }
+
+/** 탈퇴했거나 차단한 사람의 말을 단체방에서 걷어 낸다 */
+export function hideFromGroups(userIds: string[]) {
+  set((s) => {
+    const messages = { ...s.messages };
+    for (const [id, list] of Object.entries(messages)) {
+      if (s.rooms[id]?.kind === 'group') messages[id] = list.filter((m) => m.kind === 'system' || !userIds.includes(m.senderId));
+    }
+    return { messages };
+  });
+}
+
+/** 쓴 지 24시간이 지난 상태는 보이지 않는다 */
+export const statusOf = (u: Pick<PublicUser, 'status' | 'statusUntil'>) => (u.status && u.statusUntil > serverNow() ? u.status : '');
 
 export type FriendState = 'friends' | 'sent' | 'received' | 'none';
 
 /** 통화는 대화를 나눈 사이에서만 걸 수 있다: 친구이거나, 지금 대화방에서 서로 한 번씩 말한 사이 */
 export function canCallOf(s: State, userId: string): boolean {
   if (s.friends[userId]) return true;
-  return Object.values(s.rooms).some((r) => r.peer.id === userId && r.canFriend);
+  return Object.values(s.rooms).some((r) => r.peer?.id === userId && r.canFriend);
 }
 
 export function friendStateOf(s: State, userId: string): FriendState {
@@ -361,12 +507,13 @@ setInterval(() => {
   const now = serverNow();
   for (const r of Object.values(s.rooms)) if (r.expiresAt <= now) removeRoom(r.id);
   const cutoff = now - s.ttlMs;
-  let changed = false;
-  const messages: State['messages'] = {};
-  for (const [id, list] of Object.entries(get().messages)) {
-    const kept = list.filter((m) => m.createdAt > cutoff);
-    if (kept.length !== list.length) changed = true;
-    messages[id] = kept;
-  }
-  set(changed ? { messages, clock: Date.now() } : { clock: Date.now() });
+  const expired = Object.values(get().messages).flatMap((list) => list.filter((m) => m.createdAt <= cutoff));
+  forgetMedia(expired);
+  set((cur) => ({
+    clock: Date.now(),
+    ...(expired.length
+      ? { messages: Object.fromEntries(Object.entries(cur.messages).map(([id, list]) => [id, list.filter((m) => m.createdAt > cutoff)])) }
+      : {}),
+    ...(cur.unsent.some((m) => m.createdAt <= cutoff) ? { unsent: cur.unsent.filter((m) => m.createdAt > cutoff) } : {}),
+  }));
 }, 20_000);

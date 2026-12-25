@@ -9,6 +9,9 @@ self.addEventListener('push', (event) => {
   } catch {
     /* 내용이 깨져도 알림은 띄운다 */
   }
+  if (Number.isInteger(data.badge) && self.navigator.setAppBadge) {
+    event.waitUntil((data.badge ? self.navigator.setAppBadge(data.badge) : self.navigator.clearAppBadge()).catch(() => undefined));
+  }
   event.waitUntil(
     self.registration.showNotification(data.title || '곁', {
       body: data.body || '새 대화가 왔어요',

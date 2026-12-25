@@ -43,7 +43,8 @@ export const launch = () =>
   chromium.launch({
     ...chromeOptions,
     headless: true,
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'],
+    // 소리는 실제 스피커 대신 가상 장치로 낸다. 그러지 않으면 화면 없는 Chrome 에서 재생 시간이 흐르지 않는다
+    args: ['--disable-audio-output', '--use-fake-device-for-media-stream=device-count=2', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'],
   });
 
 export function reporter() {
@@ -57,6 +58,36 @@ export function reporter() {
     return results.length > 0 && results.every((r) => r[1]) ? 0 : 1;
   };
   return { ok, finish, results };
+}
+
+/** 휴대폰 크기의 창 하나. 저마다 다른 사람이다 */
+export async function openPhone(browser, base, name, lat, lng, errors) {
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    geolocation: { latitude: lat, longitude: lng, accuracy: 12 }, permissions: ['geolocation', 'camera', 'microphone', 'notifications', 'clipboard-read', 'clipboard-write'], locale: 'ko-KR',
+  });
+  const page = await ctx.newPage();
+  page.on('console', (m) => m.type() === 'error' && errors.push(`${name}: ${m.text()}`));
+  page.on('pageerror', (e) => errors.push(`${name}: ${e.message}`));
+  await page.goto(base);
+  return page;
+}
+
+export async function enterCode(page, phone) {
+  await page.fill('#phone', phone);
+  await page.tap('.onboarding .btn');
+  await page.waitForSelector('.dev-note b');
+  await page.fill('#code', await page.locator('.dev-note b').innerText());
+}
+
+export async function join(page, phone, nickname) {
+  await enterCode(page, phone);
+  await page.fill('#birth', '19950505');
+  await page.locator('.consent-all input').tap();
+  await page.tap('.onboarding .btn');
+  await page.fill('#nickname', nickname);
+  await page.tap('.onboarding .btn');
+  await page.waitForSelector('.map .me-dot', { timeout: 15000 });
 }
 
 export const cleanup = () => fs.rmSync(TMP, { recursive: true, force: true });

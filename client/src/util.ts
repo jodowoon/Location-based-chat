@@ -1,4 +1,4 @@
-import type { CallLog, Message } from '../../shared/types';
+import type { CallLog, Message, PublicUser, Room } from '../../shared/types';
 import { PHOTO_MAX_BYTES } from '../../shared/types';
 
 export const chars = (s: string) => [...s].length;
@@ -110,6 +110,8 @@ export function callText(c: CallLog, mine: boolean): string {
 /** 목록과 알림 띠에 보여 줄 한 줄 */
 export function previewOf(m: Pick<Message, 'kind' | 'body'>, mine: boolean): string {
   if (m.kind === 'image') return '사진';
+  if (m.kind === 'voice') return '음성 메시지';
+  if (m.kind === 'deleted') return '삭제된 메시지예요';
   if (m.kind === 'call') {
     const c = parseCall(m.body);
     return c ? callText(c, mine) : '통화';
@@ -128,3 +130,51 @@ export function birthFromDigits(digits: string): string | null {
 export const fmtDate = (ts: number) => new Intl.DateTimeFormat('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' }).format(ts);
 export const fmtDateTime = (ts: number) =>
   new Intl.DateTimeFormat('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(ts);
+
+/** 대화방 이름: 단체방은 방 이름, 두 사람 대화방은 상대 이름 */
+export const nameOf = (r: Room) => (r.kind === 'group' ? r.title : (r.peer?.nickname ?? ''));
+
+/** 대화방 얼굴 자리에 넣을 것 */
+export const faceOf = (r: Room): Pick<PublicUser, 'id' | 'nickname' | 'avatar'> => r.peer ?? { id: r.id, nickname: r.title, avatar: null };
+
+export const fmtDistance = (m: number) => (m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)}m` : `${(m / 1000).toFixed(1)}km`);
+
+/** 글을 보통 글과 링크로 나눈다. http(s) 주소만 링크로 친다 */
+export function linkParts(text: string): { text: string; href?: string }[] {
+  const out: { text: string; href?: string }[] = [];
+  let at = 0;
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    // 문장 끝의 마침표나 닫는 괄호는 주소가 아니다
+    const raw = m[0].replace(/[.,!?;:)\]}」』”’…]+$/u, '');
+    let href: string;
+    try {
+      const u = new URL(raw);
+      if (!u.hostname || (u.protocol !== 'http:' && u.protocol !== 'https:')) continue;
+      href = u.href;
+    } catch {
+      continue;
+    }
+    if (m.index > at) out.push({ text: text.slice(at, m.index) });
+    out.push({ text: raw, href });
+    at = m.index + raw.length;
+  }
+  if (at < text.length) out.push({ text: text.slice(at) });
+  return out;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // 보안 연결이 아닌 주소에서는 옛 방법으로
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    el.remove();
+    return ok;
+  }
+}

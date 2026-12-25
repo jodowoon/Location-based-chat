@@ -17,7 +17,7 @@ export function distance(a: { lat: number; lng: number }, b: { lat: number; lng:
 
 function push(pos: Position, force = false) {
   const { me, connected } = useStore.getState();
-  if (!me?.shareLocation || !connected) return;
+  if (!me || me.visibility === 'none' || !connected) return;
   const now = Date.now();
   if (!force && lastSent) {
     const since = now - lastSent.at;

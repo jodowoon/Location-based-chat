@@ -61,7 +61,13 @@ export function bind(socket: S) {
     const r = await requireRoom(d.roomId, uid);
     const before = Number.isInteger(d.before) && d.before > 0 ? d.before : undefined;
     const size = Number.isInteger(d.limit) ? Math.min(Math.max(1, d.limit), HISTORY_PAGE) : HISTORY_PAGE;
-    return db.listMessages(r.id, uid, before, size);
+    const page = await db.listMessages(r.id, uid, before, size);
+    if (r.kind !== 'group') return page;
+    // 단체방에는 이미 나간 사람의 말도 남아 있으므로, 누가 한 말인지 함께 알려 준다
+    const ids = new Set(page.messages.flatMap((m) => (m.replyTo ? [m.senderId, m.replyTo.senderId] : [m.senderId])));
+    for (const id of hiddenOf.get(uid) ?? []) ids.delete(id);
+    const users = (await Promise.all([...ids].map((id) => db.getPublicUser(id)))).filter((u) => u !== null);
+    return { ...page, users };
   });
 
   handle(socket, 'msg:send', async (d) => {
