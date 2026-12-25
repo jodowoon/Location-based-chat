@@ -8,7 +8,7 @@ import { ADMIN_PIN_MS, DIST_DIR, IS_PROD, MAP_TILES, METRICS_TOKEN, NODE_NAME, T
 import * as auth from '../auth';
 import * as db from '../db';
 import * as storage from '../storage';
-import { searchPlaces } from '../geocode';
+import { SearchBusy, searchPlaces } from '../geocode';
 import { sameText } from '../keys';
 import { MIN_AGE } from '../../shared/types';
 import { clientIp, counter, getHttpsPort, hostOk, isNearby, isPlainLan, isSecure, originOk, sessionCookie, tokenOf } from './guard';
@@ -30,16 +30,16 @@ const tileOrigin = (() => {
 // 화면이 쓸 수 있는 것을 하나하나 적어 둔다. 나쁜 코드가 끼어들어도 다른 곳에서 코드를 불러오거나 자료를 밖으로 보낼 수 없다
 const csp = (host: string, secure: boolean) =>
   [
-  "default-src 'self'",
-  `img-src 'self' data: blob: ${tileOrigin}`,
-  "style-src 'self' 'unsafe-inline'",
-  `connect-src 'self' ${secure ? 'wss' : 'ws'}://${host}`,
-  "media-src 'self' blob:",
-  "worker-src 'self'",
-  "object-src 'none'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-  "base-uri 'none'",
+    "default-src 'self'",
+    `img-src 'self' data: blob: ${tileOrigin}`,
+    "style-src 'self' 'unsafe-inline'",
+    `connect-src 'self' ${secure ? 'wss' : 'ws'}://${host}`,
+    "media-src 'self' blob:",
+    "worker-src 'self'",
+    "object-src 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
   ].join('; ');
 
 /** 1분 동안 한 주소에서 받을 요청 수. 이동통신은 여러 사람이 한 주소를 함께 쓰므로 넉넉히 둔다 */
@@ -52,7 +52,7 @@ app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self), payment=(), usb=(), serial=(), bluetooth=()');
-  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  if (secure) res.setHeader('Cross-Origin-Opener-Policy', 'same-origin'); // http 에서는 브라우저가 듣지 않고 경고만 낸다
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   // 감시 도구는 서버 안쪽 이름(app:3000)으로 부른다. 둘 다 이름을 속여도 얻을 것이 없다
   if (!hostOk(req) && !['/healthz', '/metrics'].includes(req.path)) {
@@ -181,12 +181,12 @@ async function enter(userId: string, verified: auth.VerifiedPhone, req: express.
   return pin ? { pinTicket: await auth.issueTicket(verified, userId), resetAt: pin.resetAt } : startSession(userId, req, res);
 }
 
-app.post('/api/auth/request', authRoute((req) => auth.requestCode(req.body?.phone, clientIp(req), isNearby(req))));
+app.post('/api/auth/request', authRoute((req) => auth.requestCode(req.body?.phone, clientIp(req), isNearby(req), req.body?.requestId)));
 
 app.post(
   '/api/auth/verify',
   authRoute(async (req, res) => {
-    const verified = await auth.verifyCode(req.body?.phone, req.body?.code, clientIp(req));
+    const verified = await auth.verifyCode(req.body?.phone, req.body?.code, req.body?.requestId, clientIp(req));
     const userId = await db.getUserIdByPhone(verified.phoneHash);
     // 이미 가입한 번호면 로그인, 처음이면 약관 동의와 닉네임을 받으러 간다
     return userId ? enter(userId, verified, req, res) : { ticket: await auth.issueTicket(verified) };
@@ -240,6 +240,9 @@ app.post(
     if (await auth.isUnderageLocked(verified.phoneHash)) {
       throw new AppError(`만 ${MIN_AGE}세 미만은 이용할 수 없어요`, 'underage');
     }
+    // 정지될 일을 하고 탈퇴한 뒤 같은 번호로 다시 들어오는 것을 막는다
+    const banned = await db.phoneBans.get(verified.phoneHash);
+    if (banned) throw new HttpError('이용이 제한된 번호예요', 403, { suspended: banned });
     requireAgreement(req.body?.agree);
     let birthDate: string;
     try {
@@ -251,7 +254,7 @@ app.post(
       }
       throw e;
     }
-    const nickname = cleanNickname(req.body?.nickname);
+    const nickname = cleanNickname(req.body?.nickname, auth.isStaffPhone(verified.phoneHash));
     await auth.redeemTicket(req.body?.ticket);
     const id = newId();
     await db.createUser({ id, nickname, birthDate, ...verified });
@@ -272,8 +275,9 @@ app.get('/api/geocode', async (req, res) => {
     if (!session) return void res.status(401).json({ error: '로그인이 필요해요', places: [] });
     if (hits.add(`geo:${session.me.id}`) > 30) return void res.status(429).json({ error: '검색을 너무 자주 하고 있어요. 잠시만요', places: [] });
     res.json({ places: await searchPlaces(String(req.query.q ?? '')) });
-  } catch {
-    res.status(502).json({ error: '지금은 검색할 수 없어요', places: [] });
+  } catch (e) {
+    if (e instanceof SearchBusy) res.status(429).json({ error: '지금 검색하는 사람이 많아요. 잠시 뒤에 다시 해 주세요', places: [] });
+    else res.status(502).json({ error: '지금은 검색할 수 없어요', places: [] });
   }
 });
 
@@ -285,7 +289,7 @@ app.post('/api/client-error', async (req, res) => {
     return;
   }
   // 주소 뒤의 물음표 부분과 긴 숫자(전화번호 등)는 지운다
-  const text = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/\?[^\s)'"]*/g, '').replace(/\d{7,}/g, '#').slice(0, max) : '');
+  const text = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/\?[^\s)'"]*/g, '').replace(/\d(?:[-. ]?\d){6,}/g, '#').slice(0, max) : '');
   const message = text(req.body?.message, 300);
   if (!message) {
     res.status(400).end();
@@ -353,4 +357,12 @@ app.use((req, res) => {
   }
   res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(index);
+});
+
+// 처리하다 난 오류. 그대로 두면 Express 가 서버의 폴더 이름과 호출 내역을 보여 준다
+app.use((e: { status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(e);
+  const status = typeof e?.status === 'number' && e.status >= 400 && e.status < 500 ? e.status : 500;
+  if (status === 500) console.error('[http]', e);
+  res.status(status).json({ error: status === 413 ? '보낸 내용이 너무 커요' : status < 500 ? '요청을 읽을 수 없어요' : '요청을 처리하지 못했어요' });
 });

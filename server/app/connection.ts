@@ -1,10 +1,9 @@
 // 연결 하나의 처음과 끝: 누구인지 확인하고, 첫 화면에 필요한 것을 주고, 끊기면 뒤처리를 한다.
-import crypto from 'node:crypto';
-import { CALL_RELAY_ONLY, MAP_TILES, MAX_SOCKETS_PER_USER, STUN_URLS, TTL_MS, TURN_CREDENTIAL, TURN_SECRET, TURN_URLS, TURN_USERNAME, WORKER_SLOT } from '../config';
+import { CALL_RELAY_ONLY, MAP_TILES, MAX_SOCKETS_PER_USER, TTL_MS, WORKER_SLOT } from '../config';
 import * as db from '../db';
 import * as presence from '../presence';
 import * as push from '../push';
-import type { IceServer, InitPayload } from '../../shared/types';
+import type { InitPayload, Me } from '../../shared/types';
 import { dropCaches, enqueue, handle, hasLocalSocket, io, loadCaches, localSockets, notifyPeers, refused, sessionRoom, userRoom, type S } from './io';
 import { tokenOf } from './guard';
 import * as map from './map';
@@ -15,18 +14,6 @@ import * as friends from './features/friends';
 import * as groups from './features/groups';
 import * as profile from './features/profile';
 import * as rooms from './features/rooms';
-
-function iceServersFor(uid: string): IceServer[] {
-  const list: IceServer[] = STUN_URLS.length ? [{ urls: STUN_URLS }] : [];
-  if (!TURN_URLS.length) return list;
-  if (TURN_SECRET) {
-    // coturn 의 use-auth-secret 방식: 하루 동안만 쓸 수 있는 이름·암호
-    const username = `${Math.floor(Date.now() / 1000) + 24 * 3600}:${uid}`;
-    const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
-    list.push({ urls: TURN_URLS, username, credential });
-  } else if (TURN_USERNAME) list.push({ urls: TURN_URLS, username: TURN_USERNAME, credential: TURN_CREDENTIAL });
-  return list;
-}
 
 /** 약관 동의 전에는 내 정보만 준다 */
 async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
@@ -59,7 +46,7 @@ async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
     requestsOut,
     blocked,
     online,
-    iceServers: iceServersFor(uid),
+    iceServers: calls.iceServersFor(uid),
     ringing: ringing && caller ? { callId: ringing.id, from: caller, kind: ringing.kind } : null,
   };
 }
@@ -97,6 +84,7 @@ io.use(async (socket, next) => {
       locOn: false,
       pinAt,
       since,
+      phone: /Mobi|Android|iPhone|iPad/.test(socket.handshake.headers['user-agent'] ?? ''),
     });
     next();
   } catch (e) {
@@ -159,10 +147,26 @@ async function greet(socket: S, first: boolean) {
   if (!socket.connected) return;
   socket.emit('init', init);
   socket.data.ready = true;
+  await pendingNews(socket, me);
   map.pushMap(socket); // 먼저 와 있던 지도 화면이 있으면 지금 채운다
   if (cameOnline) {
     presence.setOnline(uid, true);
     await notifyPeers(uid, 'user:online', { id: uid, on: true });
+  }
+}
+
+/** 접속해 있지 않은 동안 생긴, 꼭 알아야 하는 일 */
+async function pendingNews(socket: S, me: Me) {
+  const warning = await db.notices.get(me.id);
+  if (warning) {
+    // 화면이 받았다고 답한 뒤에야 지운다
+    socket.timeout(10_000).emit('notice', { text: warning, keep: true }, (failed: unknown) => {
+      if (!failed) db.notices.set(me.id, null).catch((e) => console.error('[notice]', e));
+    });
+  }
+  if (me.pinResetAt) {
+    const when = new Intl.DateTimeFormat('ko-KR', { timeZone: me.notify.quiet.tz, month: 'long', day: 'numeric' }).format(me.pinResetAt);
+    socket.emit('notice', { text: `${when}에 2단계 비밀번호가 풀려요. 누군가 초기화를 부탁했어요. 본인이 아니면 '2단계 비밀번호'에서 취소하세요.`, security: true });
   }
 }
 

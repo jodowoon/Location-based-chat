@@ -48,9 +48,9 @@ async function post(pathname: string, body: unknown) {
 /** 봇도 사람과 같은 길(휴대폰 인증)로 가입한다. 시험 모드에서만 된다 — 인증번호가 응답에 실려 오므로 */
 async function register(i: number): Promise<string> {
   const phone = `0100000${String(i).padStart(4, '0')}`;
-  const { devCode } = await post('/api/auth/request', { phone });
+  const { devCode, requestId } = await post('/api/auth/request', { phone });
   if (!devCode) throw new Error('문자 시험 모드가 아니어서 봇을 만들 수 없어요');
-  const verified = await post('/api/auth/verify', { phone, code: devCode });
+  const verified = await post('/api/auth/verify', { phone, code: devCode, requestId });
   if (verified.token) return verified.token;
   const nickname = NAMES[i % NAMES.length] + (i >= NAMES.length ? Math.floor(i / NAMES.length) + 1 : '');
   const agree = { terms: true, privacy: true, location: true, age14: true };

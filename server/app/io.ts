@@ -2,6 +2,7 @@
 import type { IncomingMessage } from 'node:http';
 import { Server, type Socket } from 'socket.io';
 import { createAdapter } from '../bus';
+import { NO_LIMITS } from '../config';
 import * as db from '../db';
 import type { MapView, PublicUser, Visibility } from '../../shared/types';
 import { clientIp, counter, hostOk, isLoopback, isPlainLan, originOk } from './guard';
@@ -33,6 +34,8 @@ export interface SocketData {
   pinAt: number;
   /** 이 기기가 로그인한 시각 */
   since: number;
+  /** 휴대폰인가. 위치는 들고 다니는 기기의 것을 먼저 믿는다 */
+  phone: boolean;
 }
 
 export type S = Socket<any, any, any, SocketData>;
@@ -137,6 +140,25 @@ export function enqueue(socket: S, job: () => Promise<void>): void {
   socket.data.queue = socket.data.queue.then(job).catch((e) => console.error('[queue]', e)).finally(() => void socket.data.waiting--);
 }
 
+/**
+ * 답이 필요 없는 잦은 소식(위치, 지도 화면, 입력 중)을 받는다. 무엇이 들어와도 프로세스가 죽지 않게 여기서 오류를 막는다 —
+ * 그냥 socket.on 으로 받으면 한 사람이 보낸 이상한 값 하나가 그 프로세스에 붙은 모두를 끊어 버린다.
+ */
+export function listen(socket: S, event: string, fn: (data: any) => unknown): void {
+  const failed = (e: unknown) => {
+    if (!tooFast(socket.data.uid, 'odd', 3, 60_000)) console.error(`[${event}]`, e);
+  };
+  socket.on(event, (data: unknown = {}) => {
+    if (socket.data.gated || typeof data !== 'object' || data === null) return;
+    try {
+      void Promise.resolve(fn(data)).catch(failed);
+    } catch (e) {
+      failed(e);
+    }
+  });
+}
+
+/** 답을 돌려주는 부탁을 받는다. 한 연결의 부탁은 온 차례대로 하나씩 처리한다 */
 export function handle(socket: S, event: string, fn: (data: any) => unknown): void {
   socket.on(event, (data: unknown, ack?: (res: unknown) => void) => {
     const reply = typeof ack === 'function' ? ack : () => undefined;
@@ -167,6 +189,7 @@ setInterval(() => {
 
 /** 정해진 시간 안에 max 번을 넘었으면 true. 넘지 않았으면 이번 것을 센다 */
 export function tooFast(uid: string, key: string, max: number, windowMs: number): boolean {
+  if (NO_LIMITS) return false;
   const id = `${uid}:${key}`;
   const now = Date.now();
   const r = recent.get(id) ?? recent.set(id, { times: [], windowMs }).get(id)!;

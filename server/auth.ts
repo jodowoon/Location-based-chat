@@ -33,8 +33,11 @@ for (const raw of ADMIN_PHONES) {
 // 인증번호·횟수 제한·가입 표는 DB 에 둔다 — 요청을 어느 작업 프로세스가 받아도 같은 답을 하도록.
 const tooMany = authStore.tooMany;
 
+const isRequestId = (v: unknown): v is string => typeof v === 'string' && /^[\w-]{22}$/.test(v);
+const slotOf = (phoneHash: string, requestId: string) => `${phoneHash}:${requestId}`;
+
 /** nearby: 이 컴퓨터나 같은 와이파이에서 온 요청인가 */
-export async function requestCode(rawPhone: unknown, ip: string, nearby: boolean) {
+export async function requestCode(rawPhone: unknown, ip: string, nearby: boolean, previous?: unknown) {
   const phone = normalizePhone(rawPhone);
   if (!phone) throw new AuthError('휴대폰 번호를 확인해 주세요');
   if (!sms) throw new AuthError('문자 발송이 아직 설정되지 않았어요', 503);
@@ -43,10 +46,9 @@ export async function requestCode(rawPhone: unknown, ip: string, nearby: boolean
 
   const key = hashPhone(phone);
   const now = Date.now();
-  const prev = await authStore.getCode(key);
-  if (prev && now - prev.sent_at < OTP_RESEND_MS) {
-    throw new AuthError(`${Math.ceil((OTP_RESEND_MS - (now - prev.sent_at)) / 1000)}초 뒤에 다시 받을 수 있어요`, 429);
-  }
+  // 기다리는 시간은 요청한 곳마다 센다. 남이 내 번호로 요청했다고 내가 못 받으면 안 된다
+  const last = await authStore.lastAt(`s:${key}:${ip}`, OTP_RESEND_MS);
+  if (last) throw new AuthError(`${Math.max(1, Math.ceil((OTP_RESEND_MS - (now - last)) / 1000))}초 뒤에 다시 받을 수 있어요`, 429);
   // 문자는 돈이 들고 남의 번호로 보낼 수도 있어 횟수를 묶는다 (시험 모드는 실제로 보내지 않으므로 번호별 제한만)
   // 번호와 주소를 묶은 한도를 먼저 센다 — 남이 내 번호로 마구 요청해도 내 자리에서는 받을 수 있게. 번호 전체의 한도는 더 넉넉하다
   const DAY = 24 * 60 * 60_000;
@@ -57,15 +59,21 @@ export async function requestCode(rawPhone: unknown, ip: string, nearby: boolean
   if (!smsIsDev && (await tooMany(`i:${ip}`, 20, 10 * 60_000))) throw new AuthError('잠시 뒤에 다시 시도해 주세요', 429);
 
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
-  await authStore.putCode(key, hmac('code', `${key}:${code}`), now + OTP_TTL_MS);
+  // 인증번호는 부탁한 화면마다 따로 둔다. 그러지 않으면 번호만 아는 사람이 일부러 다섯 번 틀려 남의 인증번호를 못 쓰게 만들 수 있다
+  if (isRequestId(previous)) await authStore.deleteCode(slotOf(key, previous));
+  const requestId = crypto.randomBytes(16).toString('base64url');
+  const slot = slotOf(key, requestId);
+  await authStore.mark(`s:${key}:${ip}`);
+  await authStore.putCode(slot, hmac('code', `${slot}:${code}`), now + OTP_TTL_MS);
   try {
     await sms.send(phone, `[곁] 인증번호 ${code} 를 입력해 주세요.`);
   } catch (e) {
-    await authStore.deleteCode(key);
+    await authStore.deleteCode(slot);
     console.error('[sms]', e);
     throw new AuthError('인증번호를 보내지 못했어요. 잠시 뒤에 다시 시도해 주세요', 502);
   }
   return {
+    requestId,
     expiresInSec: OTP_TTL_MS / 1000,
     resendInSec: OTP_RESEND_MS / 1000,
     ...(smsIsDev ? { devCode: code } : {}),
@@ -80,7 +88,7 @@ export interface VerifiedPhone {
 /** 한 주소에서 여러 번호의 인증번호를 마구 맞춰 보는 것을 막는다. 틀린 것만 센다 */
 const GUESSES_PER_IP = 40;
 
-export async function verifyCode(rawPhone: unknown, rawCode: unknown, ip: string): Promise<VerifiedPhone> {
+export async function verifyCode(rawPhone: unknown, rawCode: unknown, requestId: unknown, ip: string): Promise<VerifiedPhone> {
   const phone = normalizePhone(rawPhone);
   const code = typeof rawCode === 'string' ? rawCode.replace(/\D/g, '') : '';
   if (!phone || code.length !== 6) throw new AuthError('인증번호 6자리를 입력해 주세요');
@@ -88,22 +96,25 @@ export async function verifyCode(rawPhone: unknown, rawCode: unknown, ip: string
   const key = hashPhone(phone);
   if ((await authStore.recent(`g:${ip}`, 10 * 60_000)) >= GUESSES_PER_IP) throw new AuthError('여러 번 틀렸어요. 10분 뒤에 다시 시도해 주세요', 429);
   const expired = () => new AuthError('인증번호가 만료됐어요. 다시 받아 주세요');
+  if (!isRequestId(requestId)) throw expired();
+  const slot = slotOf(key, requestId);
   // 맞춰 보기 전에 횟수부터 올린다 — 여러 요청을 한꺼번에 보내 횟수 제한을 비켜 가지 못하게
-  const p = await authStore.addTry(key);
+  const p = await authStore.addTry(slot);
   if (!p || p.expires_at < Date.now()) {
-    await authStore.deleteCode(key);
+    await authStore.deleteCode(slot);
     throw expired();
   }
   if (p.tries > OTP_MAX_TRIES) {
-    await authStore.deleteCode(key);
+    await authStore.deleteCode(slot);
     throw new AuthError('여러 번 틀려서 인증번호를 쓸 수 없게 됐어요. 다시 받아 주세요', 429);
   }
-  const given = Buffer.from(hmac('code', `${key}:${code}`));
+  const given = Buffer.from(hmac('code', `${slot}:${code}`));
   if (!crypto.timingSafeEqual(given, Buffer.from(p.code_hash))) {
     await authStore.mark(`g:${ip}`);
     throw new AuthError(`인증번호가 맞지 않아요 (${OTP_MAX_TRIES - p.tries}번 더 시도할 수 있어요)`);
   }
-  if (!(await authStore.deleteCode(key))) throw expired(); // 한 번 쓴 인증번호는 다시 쓸 수 없다
+  if (!(await authStore.deleteCode(slot))) throw expired(); // 한 번 쓴 인증번호는 다시 쓸 수 없다
+  await authStore.forget(`s:${key}:${ip}`); // 제대로 마쳤으면 다른 기기에서 곧바로 다시 받을 수 있다
   return { phoneHash: key, phoneTail: phone.slice(-4) };
 }
 
@@ -197,6 +208,7 @@ export async function needsPin(userId: string): Promise<{ resetAt: number | null
   await pins.set(userId, null);
   return null;
 }
+export const isStaffPhone = (phoneHash: string) => adminPhoneHashes.has(phoneHash);
 export const askPinReset = (userId: string) => pins.askReset(userId, Date.now() + PIN_RESET_MS);
 
 export const sweep = () => authStore.sweep();

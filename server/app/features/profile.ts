@@ -5,7 +5,7 @@ import * as storage from '../../storage';
 import type { PublicUser, Visibility } from '../../../shared/types';
 import * as auth from '../../auth';
 import * as push from '../../push';
-import { emitTo, handle, io, kickSessions, limit, localSockets, notifyPeers, requireUser, tooFast, userRoom, type S } from '../io';
+import { emitTo, handle, io, kickSessions, limit, listen, localSockets, notifyPeers, requireUser, tooFast, userRoom, type S } from '../io';
 import { warn } from '../security';
 import { setVisibility } from '../map';
 import { saveAvatar } from '../media';
@@ -38,8 +38,8 @@ export function bind(socket: S) {
 
   handle(socket, 'profile:update', async (d) => {
     const cur = (await db.getMe(uid))!;
-    const next = { ...cur };
-    if (d.nickname !== undefined) next.nickname = cleanNickname(d.nickname);
+    const next: db.UserPatch = {};
+    if (d.nickname !== undefined) next.nickname = cleanNickname(d.nickname, cur.isAdmin);
     if (d.bio !== undefined) next.bio = cleanBio(d.bio);
     if (d.tags !== undefined) next.tags = cleanTags(d.tags);
     if (d.status !== undefined) {
@@ -52,32 +52,40 @@ export function bind(socket: S) {
       next.visibility = d.visibility as Visibility;
     }
     if (d.avatar === null) next.avatar = null;
-    else if (typeof d.avatar === 'string') next.avatar = await saveAvatar(uid, d.avatar);
+    else if (typeof d.avatar === 'string') {
+      limit(socket, 'avatar', 10, 600_000, '사진을 너무 자주 바꾸고 있어요. 잠시만요');
+      next.avatar = await saveAvatar(uid, d.avatar);
+    }
 
-    await db.saveUser(next);
-    if (next.visibility !== cur.visibility) setVisibility(uid, next.visibility);
-    if (next.avatar !== cur.avatar) {
-      storage.remove(cur.avatar);
-      if (next.avatar) await db.photos.add(uid, next.avatar); // 운영자가 훑어볼 목록에 올린다
+    const saved = await db.saveUser(uid, next);
+    if (!saved) {
+      storage.remove(next.avatar);
+      throw new AppError('사용자를 찾을 수 없어요');
+    }
+    const { before, after } = saved;
+    if (after.visibility !== before.visibility) setVisibility(uid, after.visibility);
+    if (after.avatar !== before.avatar) {
+      storage.remove(before.avatar);
+      if (after.avatar) await db.photos.add(uid, after.avatar); // 운영자가 훑어볼 목록에 올린다
     }
 
     const pub: PublicUser = {
-      id: uid, nickname: next.nickname, bio: next.bio, avatar: next.avatar, tags: next.tags, status: next.status, statusUntil: next.statusUntil,
+      id: uid, nickname: after.nickname, bio: after.bio, avatar: after.avatar, tags: after.tags, status: after.status, statusUntil: after.statusUntil,
     };
-    if ((Object.keys(pub) as (keyof PublicUser)[]).some((k) => String(pub[k]) !== String(cur[k]))) {
+    if ((Object.keys(pub) as (keyof PublicUser)[]).some((k) => String(pub[k]) !== String(before[k]))) {
       for (const s of localSockets(uid)) s.data.name = pub.nickname;
       presence.setProfile(uid, pub);
       await notifyPeers(uid, 'user:update', { user: pub });
     }
-    socket.to(userRoom(uid)).emit('me:update', { me: next });
-    return { me: next };
+    socket.to(userRoom(uid)).emit('me:update', { me: after });
+    return { me: after };
   });
 
   // ── 알림과 로그인한 기기
 
   let shown: boolean | undefined;
-  socket.on('app:visible', (d: { visible?: unknown }) => {
-    const visible = d?.visible !== false;
+  listen(socket, 'app:visible', (d: { visible?: unknown }) => {
+    const visible = d.visible !== false;
     // 바뀐 것만 적는다. 쏟아 내어 DB 쓰기를 밀리게 하지 못하게
     if (visible === shown || tooFast(uid, 'visible', 60, 60_000)) return;
     shown = visible;
@@ -99,18 +107,20 @@ export function bind(socket: S) {
 
   handle(socket, 'device:list', async () => ({ devices: await db.sessions.list(uid, socket.data.sessionId) }));
 
+  /** 먼저 쓰던 기기(others)가 있는데 이 기기는 하루 안에 새로 들어왔는가. 전부터 있던 2단계 비밀번호를 통과했으면 본인으로 본다 */
+  const isNewcomer = async (others: { createdAt: number }[]) => {
+    const { since } = socket.data;
+    if (Date.now() - since >= NEW_DEVICE_MS || !others.some((x) => x.createdAt < since)) return false;
+    const pin = await db.pins.get(uid);
+    return !pin || Date.now() - pin.setAt < NEW_DEVICE_MS;
+  };
+
   handle(socket, 'device:remove', async (d) => {
     // others: 지금 쓰는 기기만 남기고 모두 로그아웃
     const list = (await db.sessions.list(uid, socket.data.sessionId)).filter((x) => !x.current && (d.others === true || x.id === d.id));
     const ids = list.map((x) => x.id);
     // 문자를 가로채 방금 들어온 사람이 주인의 기기부터 쫓아내지 못하게 한다
-    const { since } = socket.data;
-    if (Date.now() - since < NEW_DEVICE_MS && list.some((x) => x.createdAt < since)) {
-      const pin = await db.pins.get(uid);
-      if (!pin || Date.now() - pin.setAt < NEW_DEVICE_MS) {
-        throw new AppError('새로 로그인한 기기에서는 하루가 지나야 먼저 쓰던 기기를 로그아웃시킬 수 있어요', 'new_device');
-      }
-    }
+    if (await isNewcomer(list)) throw new AppError('새로 로그인한 기기에서는 하루가 지나야 먼저 쓰던 기기를 로그아웃시킬 수 있어요', 'new_device');
     kickSessions(await db.sessions.remove(uid, ids));
     return { devices: await db.sessions.list(uid, socket.data.sessionId) };
   });
@@ -167,6 +177,12 @@ export function bind(socket: S) {
     return tellMe();
   });
 
+  /** 누군가 부탁한 초기화를 취소한다. 이미 들어와 있는 기기라면 어느 것이든 할 수 있다 */
+  handle(socket, 'pin:keep', async () => {
+    await db.pins.cancelReset(uid);
+    return tellMe();
+  });
+
   handle(socket, 'pin:remove', async (d) => {
     await auth.checkPin(uid, d.current);
     await db.pins.set(uid, null);
@@ -181,7 +197,14 @@ export function bind(socket: S) {
     await pinned();
   });
 
-  handle(socket, 'account:delete', async () => {
+  // 되돌릴 수 없는 일이다. 주운 휴대폰이나 가로챈 문자로 들어온 사람이 남의 계정을 지우지 못하게 한다
+  handle(socket, 'account:delete', async (d) => {
+    const others = (await db.sessions.list(uid, socket.data.sessionId)).filter((x) => !x.current);
+    if (await isNewcomer(others)) throw new AppError('새로 로그인한 기기에서는 하루가 지나야 탈퇴할 수 있어요. 먼저 쓰던 기기에서는 바로 할 수 있어요', 'new_device');
+    if (await db.pins.get(uid)) {
+      if (typeof d.pin !== 'string') throw new AppError('2단계 비밀번호를 확인해 주세요', 'pin_needed');
+      await auth.checkPin(uid, d.pin);
+    }
     const peers = await db.listOnlinePeerIds(uid);
     const avatar = (await db.getMe(uid))?.avatar;
     await closeCallsOf(uid);

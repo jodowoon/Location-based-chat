@@ -21,12 +21,17 @@ export function keyFile(name: string): string {
 }
 
 function loadSecret(): string {
-  if (SECRET_KEY) return SECRET_KEY;
+  if (SECRET_KEY) {
+    if (SECRET_KEY.length < 32) throw new Error('SECRET_KEY 가 너무 짧습니다. 32자 이상이어야 합니다 (예: openssl rand -hex 32)');
+    return SECRET_KEY;
+  }
   const file = keyFile('secret.key');
   if (!fs.existsSync(file)) fs.writeFileSync(file, crypto.randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
   return fs.readFileSync(file, 'utf8').trim();
 }
 const secret = loadSecret();
+/** 서버 밖으로 나가는, 암호로 잠근 백업에만 함께 담는다 */
+export const secretForBackup = () => secret;
 
 /** 같은 값인지 알아볼 수만 있는 값. label 이 다르면 같은 값도 다르게 나온다 */
 export const hmac = (label: string, value: string) => crypto.createHmac('sha256', secret).update(`${label}:${value}`).digest('hex');

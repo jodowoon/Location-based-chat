@@ -104,6 +104,7 @@ function spawn(slot: number) {
   worker.on('message', (m: { t?: string }) => {
     if (m?.t !== 'ready') return;
     readyCount++;
+    handOver(unhanded.splice(0));
     if (!announced && readyCount >= WORKERS) {
       announced = true;
       console.log(`http://localhost:${PORT}  (작업 프로세스 ${WORKERS}개, ${db.db.dialect === 'postgres' ? 'PostgreSQL' : 'SQLite'}${REDIS_URL ? ', Redis' : ''})`);
@@ -122,9 +123,14 @@ function spawn(slot: number) {
 }
 
 /** 사라진 연결의 뒤처리(통화 정리·접속 종료 알림)를 살아 있는 작업 프로세스 하나에 맡긴다 */
+let unhanded: { socket_id: string; user_id: string }[] = [];
 function handOver(gone: { socket_id: string; user_id: string }[]) {
   const alive = Object.values(cluster.workers ?? {}).find((w) => w && !w.isDead() && w.isConnected());
-  if (!alive || !gone.length) return;
+  if (!gone.length) return;
+  if (!alive) {
+    unhanded.push(...gone); // 하나뿐이던 프로세스가 죽었다 — 다시 뜨면 맡긴다
+    return;
+  }
   alive.send({ t: 'worker-gone', sockets: gone.map((g) => g.socket_id), users: [...new Set(gone.map((g) => g.user_id))] }, () => undefined);
 }
 
@@ -137,6 +143,7 @@ cluster.on('exit', async (worker: Worker, code) => {
   let gone: { socket_id: string; user_id: string }[] = [];
   try {
     gone = await db.online.clearWorker(NODE_NAME, slot);
+    await db.locLog.closeFor([...new Set(gone.map((g) => g.user_id))]);
   } catch (e) {
     console.error('[primary] 접속 목록 정리 실패', e);
   }

@@ -17,6 +17,10 @@ const ACTION_NAMES: Record<AdminAction, string> = { none: '문제없음', warn: 
 /** 이용 정지: 지금 접속해 있으면 알리고 끊는다. 정지 기간에는 로그인도 연결도 되지 않는다 */
 async function suspend(userId: string, until: number, reason: string) {
   await db.setSuspension(userId, until, reason);
+  await shutOut(userId, { until, reason });
+}
+
+async function shutOut(userId: string, { until, reason }: db.Suspension) {
   await closeCallsOf(userId);
   presence.remove(userId);
   io.in(userRoom(userId)).emit('suspended', { until, reason });
@@ -84,10 +88,23 @@ export function bind(socket: S) {
       throw new AppError('이미 처리된 신고예요');
     }
     await log(`신고 처리: ${ACTION_NAMES[action]}`, r.target_name);
-    if (action === 'warn') toUser(r.target_id).emit('notice', { text: `운영 기준 위반(${reason})으로 경고를 받았어요. 반복되면 이용이 제한돼요.` });
-    else if (action === 'suspend7') await suspend(r.target_id, Date.now() + 7 * DAY, reason);
-    else if (action === 'suspend30') await suspend(r.target_id, Date.now() + 30 * DAY, reason);
-    else if (action === 'ban') await suspend(r.target_id, FOREVER, reason);
+    // 신고당한 뒤 탈퇴했다면, 같은 번호로 다시 가입한 계정에 조치한다
+    const targetId = (await db.getPublicUser(r.target_id)) ? r.target_id : r.target_hash && (await db.getUserIdByPhone(r.target_hash));
+    if (action === 'warn') {
+      if (!targetId) return;
+      const text = `운영 기준 위반(${reason})으로 경고를 받았어요. 반복되면 이용이 제한돼요.`;
+      // 접속해 있지 않으면 다음에 들어올 때 보여 준다
+      if (await db.online.has(targetId)) toUser(targetId).emit('notice', { text, keep: true });
+      else await db.notices.set(targetId, text);
+      return;
+    }
+    const until = { suspend7: Date.now() + 7 * DAY, suspend30: Date.now() + 30 * DAY, ban: FOREVER, none: 0 }[action];
+    if (!until) return;
+    if (targetId) {
+      // 다른 신고로 이미 더 길게 정지돼 있으면 줄이지 않는다. 줄이거나 푸는 것은 사용자 화면에서만
+      const now = await db.extendSuspension(targetId, until, reason);
+      if (now) await shutOut(targetId, now);
+    } else if (r.target_hash) await db.phoneBans.put(r.target_hash, until, reason); // 다시 가입하지 못하게 번호에 건다
   });
 
   admin('admin:photos', async () => ({

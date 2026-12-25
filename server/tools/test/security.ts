@@ -34,7 +34,7 @@ const canJoin = (extraHeaders: Record<string, string>, auth: object = {}) =>
 /** 문자 인증까지 마친 상태로 */
 async function verified(phone: string, headers: Record<string, string> = {}) {
   const sent = await post('/api/auth/request', { phone });
-  return post('/api/auth/verify', { phone, code: sent.body.devCode }, headers);
+  return post('/api/auth/verify', { phone, code: sent.body.devCode, requestId: sent.body.requestId }, headers);
 }
 
 export async function security(stage: Stage, httpsPort: number) {
@@ -87,7 +87,7 @@ export async function security(stage: Stage, httpsPort: number) {
   const mine = await register('라라', phone);
   const web = { Origin: local };
   const sent = await fetch(`${local}/api/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...web }, body: JSON.stringify({ phone }) }).then((r) => r.json());
-  const login = await fetch(`${local}/api/auth/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...web }, body: JSON.stringify({ phone, code: sent.devCode }) });
+  const login = await fetch(`${local}/api/auth/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...web }, body: JSON.stringify({ phone, code: sent.devCode, requestId: sent.requestId }) });
   const cookie = login.headers.get('set-cookie') ?? '';
   const loginBody = await login.json();
   check('브라우저에는 화면의 코드가 읽을 수 없는 쿠키로만 열쇠를 준다', loginBody.me?.id === mine.me.id && !('token' in loginBody) && /^gyeot=[0-9a-f]{64};.*HttpOnly;.*SameSite=Strict/.test(cookie), { cookie, loginBody });
@@ -242,8 +242,8 @@ export async function security(stage: Stage, httpsPort: number) {
   let blocked = 0;
   for (let i = 0; i < 45; i++) {
     const p = newPhone();
-    await post('/api/auth/request', { phone: p });
-    if ((await post('/api/auth/verify', { phone: p, code: '000000' })).status === 429) blocked++;
+    const { requestId } = (await post('/api/auth/request', { phone: p })).body;
+    if ((await post('/api/auth/verify', { phone: p, code: '000000', requestId })).status === 429) blocked++;
   }
   check('한곳에서 여러 번호의 인증번호를 마구 맞춰 보면 막는다', blocked > 0 && blocked < 10, blocked);
   let refused = 0;
@@ -281,8 +281,8 @@ async function onLan(httpsPort: number, httpPort: string) {
   const phone = newPhone();
   const hdr = { 'Content-Type': 'application/json', Origin: safe };
   const call = (p: string, body: object) => raw(safe + p, { method: 'POST', headers: hdr, ca: ca.toString() }, JSON.stringify(body));
-  const code = JSON.parse((await call('/api/auth/request', { phone })).text).devCode;
-  const { ticket } = JSON.parse((await call('/api/auth/verify', { phone, code })).text);
+  const { devCode: code, requestId } = JSON.parse((await call('/api/auth/request', { phone })).text);
+  const { ticket } = JSON.parse((await call('/api/auth/verify', { phone, code, requestId })).text);
   const up = await call('/api/auth/signup', { ticket, nickname: '휴대폰', agree: AGREE, birthDate: '1995-05-05' });
   check('보안 주소의 쿠키는 그 주소의 https 에서만 쓰인다', /^__Host-gyeot=\w+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=\d+; Secure$/.test(String(up.headers['set-cookie']?.[0])), up.headers['set-cookie']);
 }

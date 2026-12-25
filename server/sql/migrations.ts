@@ -405,6 +405,25 @@ CREATE INDEX admin_logs_at ON admin_logs(at);
 `,
     after: lockExisting,
   },
+  {
+    id: 6,
+    name: '번호로 거는 이용 정지, 못 본 경고 전하기',
+    sql: `
+-- 신고당한 뒤 탈퇴하고 같은 번호로 다시 가입해도 조치를 피할 수 없게, 신고에 번호를 섞은 값을 함께 적는다
+ALTER TABLE reports ADD COLUMN target_hash TEXT;
+UPDATE reports SET target_hash = (SELECT u.phone_hash FROM users u WHERE u.id = reports.target_id);
+-- 이미 탈퇴한 번호에 건 이용 정지. 기간이 지나면 지운다
+CREATE TABLE phone_bans (
+  phone_hash TEXT PRIMARY KEY,
+  until INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+-- 접속해 있지 않을 때 받은 운영자의 경고. 화면에 뜰 때까지 남는다
+ALTER TABLE users ADD COLUMN notice TEXT;
+-- 로그인이 끝난 기기에 남아 있던 알림 구독
+DELETE FROM push_subs WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions);
+`,
+  },
 ];
 
 /** 이미 적혀 있던 대화와 개인정보를 잠근다. 여기서 쓰는 자리 이름(aad)은 db.ts 와 같아야 한다 */

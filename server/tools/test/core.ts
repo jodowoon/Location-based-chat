@@ -31,12 +31,13 @@ export async function core(stage: Stage, TTL: number) {
   const sent = await post('/api/auth/request', { phone: phoneA });
   check('인증번호를 요청하면 6자리가 발급된다', sent.status === 200 && /^\d{6}$/.test(sent.body.devCode), sent.body);
   check('곧바로 다시 요청하면 잠시 기다리게 한다', (await post('/api/auth/request', { phone: '+82 10 1234 5678' })).status === 429);
+  const { requestId } = sent.body;
   const wrongCode = sent.body.devCode === '000000' ? '111111' : '000000';
-  const wrong = await post('/api/auth/verify', { phone: phoneA, code: wrongCode });
+  const wrong = await post('/api/auth/verify', { phone: phoneA, code: wrongCode, requestId });
   check('틀린 인증번호는 거절', wrong.status === 400 && !wrong.body.token && !wrong.body.ticket);
-  const verified = await post('/api/auth/verify', { phone: phoneA, code: sent.body.devCode });
+  const verified = await post('/api/auth/verify', { phone: phoneA, code: sent.body.devCode, requestId });
   check('처음 온 번호는 닉네임을 정하러 간다', verified.status === 200 && !!verified.body.ticket && !verified.body.token);
-  check('한 번 쓴 인증번호는 다시 쓸 수 없다', (await post('/api/auth/verify', { phone: phoneA, code: sent.body.devCode })).status === 400);
+  check('한 번 쓴 인증번호는 다시 쓸 수 없다', (await post('/api/auth/verify', { phone: phoneA, code: sent.body.devCode, requestId })).status === 400);
   check('빈 닉네임으로는 가입할 수 없다', (await post('/api/auth/signup', { ticket: verified.body.ticket, nickname: ' ', ...CONSENT })).status === 400);
   const noAgree = await post('/api/auth/signup', { ticket: verified.body.ticket, nickname: '가람', birthDate: '1995-05-05', agree: { ...AGREE, location: false } });
   check('필수 약관 가운데 하나라도 빠지면 가입할 수 없다', noAgree.status === 400 && !noAgree.body.token, noAgree.body);
@@ -49,17 +50,18 @@ export async function core(stage: Stage, TTL: number) {
   check('만 14세 미만으로 확인되면 쓰던 표도 사라진다', (await post('/api/auth/signup', { ticket: verified.body.ticket, nickname: '어린이', ...CONSENT })).status === 400);
   const exact = await register('열네살', undefined, birthFor(14));
   check('만 14세가 된 날부터는 가입할 수 있다', !!exact.token);
-  const v2 = await post('/api/auth/verify', { phone: '01099990000', code: (await post('/api/auth/request', { phone: '01099990000' })).body.devCode });
+  const again0 = (await post('/api/auth/request', { phone: '01099990000' })).body;
+  const v2 = await post('/api/auth/verify', { phone: '01099990000', code: again0.devCode, requestId: again0.requestId });
   const signed = await post('/api/auth/signup', { ticket: v2.body.ticket, nickname: '가람', ...CONSENT });
   check('닉네임을 정하면 가입이 끝난다', signed.status === 200 && !!signed.body.token && signed.body.me.phoneTail === '0000', signed.body);
   check('가입에 쓴 표는 다시 쓸 수 없다', (await post('/api/auth/signup', { ticket: v2.body.ticket, nickname: '또', ...CONSENT })).status === 400);
   const ra = signed.body as { token: string; me: { id: string } };
 
   const locked = newPhone();
-  const lockCode = (await post('/api/auth/request', { phone: locked })).body.devCode;
+  const { devCode: lockCode, requestId: lockId } = (await post('/api/auth/request', { phone: locked })).body;
   const miss = lockCode === '000000' ? '111111' : '000000';
-  for (let i = 0; i < 5; i++) await post('/api/auth/verify', { phone: locked, code: miss });
-  check('다섯 번 틀리면 맞는 번호도 받지 않는다', (await post('/api/auth/verify', { phone: locked, code: lockCode })).status === 429);
+  for (let i = 0; i < 5; i++) await post('/api/auth/verify', { phone: locked, code: miss, requestId: lockId });
+  check('다섯 번 틀리면 맞는 번호도 받지 않는다', (await post('/api/auth/verify', { phone: locked, code: lockCode, requestId: lockId })).status === 429);
 
   console.log('가입과 접속');
   const rb = await register('나래');

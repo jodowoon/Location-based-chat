@@ -13,7 +13,7 @@ const TABLES: [name: string, order: string][] = [
   ['rooms', 'id'], ['room_members', 'room_id, user_id'], ['room_bans', 'room_id, user_id'], ['messages', 'id'], ['reactions', 'message_id, user_id'],
   ['friends', 'user_id, friend_id'], ['friend_requests', 'from_id, to_id'], ['blocks', 'user_id, blocked_id'],
   ['reports', 'id'], ['photo_reviews', 'id'], ['banned_words', 'word'], ['location_logs', 'id'], ['client_errors', 'id'],
-  ['admin_logs', 'id'],
+  ['admin_logs', 'id'], ['phone_bans', 'phone_hash'],
 ];
 const NUMBERED = ['messages', 'photo_reviews', 'location_logs', 'client_errors', 'admin_logs'];
 /** 24시간이면 사라지는 대화. 백업에 넣으면 지운 뒤에도 남게 되므로 옮길 때만 담는다 */

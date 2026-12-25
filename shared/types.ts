@@ -35,6 +35,8 @@ export interface Me extends PublicUser {
   needsBirthDate: boolean;
   /** 2단계 비밀번호를 정해 두었는가 */
   hasPin: boolean;
+  /** 누군가 2단계 비밀번호를 초기화해 달라고 했다면 풀리는 시각 */
+  pinResetAt: number | null;
   isAdmin: boolean;
 }
 

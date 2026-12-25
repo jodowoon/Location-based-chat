@@ -1,6 +1,6 @@
 // 정해진 시간마다 하는 일: 24시간 규칙, 오래된 기록 정리, 끊긴 통화 정리, 상태 보고.
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { ADMIN_LOG_KEEP_MS, CALL_GRACE_MS, LOCATION_LOG_KEEP_MS, PURGE_INTERVAL_MS, REPORT_KEEP_MS, WORKER_SLOT } from '../config';
+import { ADMIN_LOG_KEEP_MS, CALL_GRACE_MS, FILE_SWEEP_MS, LOCATION_LOG_KEEP_MS, PURGE_INTERVAL_MS, REPORT_KEEP_MS, WORKER_SLOT } from '../config';
 import * as auth from '../auth';
 import * as db from '../db';
 import * as moderation from '../moderation';
@@ -37,10 +37,22 @@ async function purge() {
 async function housekeeping() {
   await auth.sweep();
   await db.sessions.purge();
+  await db.phoneBans.purge();
   await db.locLog.purge(Date.now() - LOCATION_LOG_KEEP_MS);
   await db.adminLogs.purge(Date.now() - ADMIN_LOG_KEEP_MS);
   await db.clientErrors.purge(Date.now() - ERROR_KEEP_MS);
   storage.removeAll(await db.reports.purgeOld(Date.now() - REPORT_KEEP_MS));
+}
+
+/**
+ * 어느 대화에도 붙어 있지 않은 대화 사진·음성을 지운다. 저장한 바로 뒤에 프로세스가 죽으면 24시간 규칙이 지울 근거가 없어 영영 남는다.
+ * 지금 막 올라오는 중인 파일을 지우지 않게, 한 시간 사이를 두고 두 번 다 주인이 없던 것만 지운다.
+ */
+let lonely = new Set<string>();
+async function sweepFiles() {
+  const now = await db.orphansOf(await storage.listChatFiles());
+  storage.removeAll(now.filter((url) => lonely.has(url)));
+  lonely = new Set(now);
 }
 
 /** 서버에서 직접 로그아웃시킨 기기(npm run admin -- unlock)처럼, 로그인이 사라졌는데 이어져 있는 연결을 끊는다 */
@@ -79,6 +91,7 @@ export function startJobs() {
   if (WORKER_SLOT === 0) {
     every('purge', PURGE_INTERVAL_MS, purge, true);
     every('housekeeping', 10 * 60_000, housekeeping, true);
+    every('files', FILE_SWEEP_MS, sweepFiles, true);
   }
   every('calls', Math.min(5_000, CALL_GRACE_MS / 2), sweepCalls);
   every('sessions', 60_000, dropDead);

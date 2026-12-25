@@ -13,9 +13,10 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { pipeline } from 'node:stream/promises';
-import { BACKUP_DIR, BACKUP_KEEP, BACKUP_PASSPHRASE, BACKUP_REMOTE_KEEP, BACKUP_S3, KEY_DIR, NODE_NAME, UPLOAD_DIR, UPLOAD_S3 } from './config';
+import { BACKUP_DIR, BACKUP_KEEP, BACKUP_PASSPHRASE, BACKUP_REMOTE_KEEP, BACKUP_S3, KEY_DIR, NODE_NAME, UPLOAD_DIR, UPLOAD_S3, VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY } from './config';
 import { db } from './db';
 import { exportTo } from './dump';
+import { secretForBackup } from './keys';
 import { openS3 } from './s3';
 import type { SqliteDriver } from './sql/sqlite';
 
@@ -79,11 +80,16 @@ const REMOTE_PREFIX = `gyeot-backup/${NODE_NAME}/`;
 async function sendOut(stamp: string): Promise<string | null> {
   if (!BACKUP_S3) return null;
   if (!BACKUP_PASSPHRASE) throw new Error('BACKUP_PASSPHRASE 가 비어 있어 백업을 서버 밖으로 보내지 않았습니다 (이 서버에는 저장됨)');
+  if (BACKUP_PASSPHRASE.length < 16) throw new Error('BACKUP_PASSPHRASE 가 너무 짧아 백업을 서버 밖으로 보내지 않았습니다. 16자 이상으로 정해 주세요');
   const file = path.join(BACKUP_DIR, `.sending-${process.pid}`);
   const keys = path.join(BACKUP_DIR, 'keys');
   try {
     await fs.promises.mkdir(keys, { recursive: true });
-    for (const name of ['secret.key', 'vapid.json']) await fs.promises.copyFile(path.join(KEY_DIR, name), path.join(keys, name)).catch(() => undefined);
+    // 열쇠를 환경 변수로 준 서버에는 파일이 없다. 실제로 쓰고 있는 값을 적는다 — 빠지면 백업을 풀어도 아무도 로그인할 수 없다
+    await fs.promises.writeFile(path.join(keys, 'secret.key'), secretForBackup(), { mode: 0o600 });
+    if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+      await fs.promises.writeFile(path.join(keys, 'vapid.json'), JSON.stringify({ publicKey: VAPID_PUBLIC_KEY, privateKey: VAPID_PRIVATE_KEY }), { mode: 0o600 });
+    } else await fs.promises.copyFile(path.join(KEY_DIR, 'vapid.json'), path.join(keys, 'vapid.json')).catch(() => undefined); // 서버를 한 번도 켜지 않았으면 아직 없다
     await seal(BACKUP_DIR, [stamp, 'uploads', 'keys'], file, BACKUP_PASSPHRASE);
     const s3 = openS3(BACKUP_S3);
     const key = `${REMOTE_PREFIX}${stamp}.tar.gz.enc`;

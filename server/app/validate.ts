@@ -14,9 +14,12 @@ export const sha256 = (s: string) => crypto.createHash('sha256').update(s).diges
 export const newId = () => crypto.randomBytes(12).toString('base64url');
 export const chars = (s: string) => [...s].length;
 
+const HIDDEN = /(?<!\p{Extended_Pictographic}\uFE0F?|\p{Emoji_Modifier})\u200D|(?!\u200D)[\p{Cf}\p{Cc}\u115F\u1160\u3164\uFFA0]/gu;
+
 export function cleanText(v: unknown, max: number): string {
   if (typeof v !== 'string') throw new AppError('입력값을 확인해 주세요');
-  const s = v.replace(/\s+/g, ' ').trim();
+  // 보이지 않는 글자와 글자 방향을 뒤집는 문자는 뺀다 (이름을 비슷하게 꾸며 남인 척하지 못하게). 이모티콘을 잇는 것(ZWJ)은 둔다
+  const s = v.normalize('NFC').replace(/\s+/g, ' ').replace(HIDDEN, '').trim();
   if (chars(s) > max) throw new AppError(`${max}자까지 쓸 수 있어요`);
   return s;
 }
@@ -27,9 +30,17 @@ function polite(v: unknown, max: number, where: string): string {
   return s;
 }
 
-export function cleanNickname(v: unknown): string {
+/** 서비스가 보낸 것처럼 보이는 이름. 알림의 제목으로 닉네임이 그대로 나가므로 "곁 보안 알림" 같은 것을 흉내 낼 수 있다 */
+function soundsOfficial(s: string): boolean {
+  const flat = s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  return flat === '곁' || /운영자|운영팀|관리자|고객센터|보안알림|보안팀|곁(공식|보안|알림|운영|관리)|^admin|^gyeot$/.test(flat);
+}
+
+/** staff: 운영자로 정해 둔 번호의 주인. 이 사람만 "운영자" 같은 이름을 쓸 수 있다 */
+export function cleanNickname(v: unknown, staff = false): string {
   const s = polite(v, NICKNAME_MAX, '닉네임');
   if (!s) throw new AppError('닉네임을 입력해 주세요');
+  if (!staff && soundsOfficial(s)) throw new AppError('운영자로 오해할 수 있는 이름은 쓸 수 없어요');
   return s;
 }
 
@@ -39,6 +50,7 @@ export const cleanStatus = (v: unknown) => polite(v, STATUS_MAX, '상태');
 export function cleanGroupTitle(v: unknown): string {
   const s = polite(v, GROUP_TITLE_MAX, '대화방 이름');
   if (chars(s) < 2) throw new AppError('대화방 이름을 두 글자 이상 써 주세요');
+  if (soundsOfficial(s)) throw new AppError('운영자로 오해할 수 있는 이름은 쓸 수 없어요');
   return s;
 }
 

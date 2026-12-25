@@ -24,6 +24,9 @@ export const DIST_DIR = process.env.DIST_DIR ? path.resolve(process.env.DIST_DIR
 export const TTL_MS = num(process.env.TTL_MS, 24 * 60 * 60 * 1000);
 export const PURGE_INTERVAL_MS = num(process.env.PURGE_INTERVAL_MS, 60 * 1000);
 
+/** 주인 없는 대화 파일을 찾아보는 간격 */
+export const FILE_SWEEP_MS = num(process.env.FILE_SWEEP_MS, 60 * 60 * 1000);
+
 /** 접속이 끊긴 뒤에도 지도에 남겨 두는 시간 */
 export const OFFLINE_LINGER_MS = num(process.env.OFFLINE_LINGER_MS, 10 * 60 * 1000);
 export const MAP_TICK_MS = 1000;
@@ -67,6 +70,9 @@ export const VAPID_SUBJECT = process.env.VAPID_SUBJECT ?? 'mailto:admin@example.
 
 /** 푸시를 보내도 되는 곳을 더할 때 (주소:포트, 쉼표로 구분). 구글·애플·모질라·마이크로소프트는 늘 허락한다 */
 export const PUSH_HOSTS = (process.env.PUSH_HOSTS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+
+/** 비정상 입력 검사(npm test -- fuzz)에서만: 횟수 제한에 가려 안쪽 코드까지 닿지 못하는 일이 없게 끈다. 시험 환경이 아니면 듣지 않는다 */
+export const NO_LIMITS = process.env.NODE_ENV === 'test' && process.env.NO_LIMITS === '1';
 
 // ───────── 여러 프로세스
 

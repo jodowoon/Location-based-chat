@@ -69,6 +69,10 @@ export function remove(url: string | null | undefined): void {
   else fs.rm(path.join(UPLOAD_DIR, key), { force: true }, () => undefined);
 }
 
+/** 이 서버 폴더에 있는 대화 사진·음성의 주소 (밖의 저장소를 쓰면 빈 목록 — 그쪽은 저장소의 수명 규칙에 맡긴다) */
+export const listChatFiles = async (): Promise<string[]> =>
+  s3 ? [] : (await fs.promises.readdir(path.join(UPLOAD_DIR, 'chat'), { withFileTypes: true }).catch(() => [])).filter((f) => f.isFile()).map((f) => `/uploads/chat/${f.name}`);
+
 export const removeAll = (urls: string[]) => urls.forEach(remove);
 
 /** 다른 이름으로 하나 더 저장한다. 원본이 없으면 null */

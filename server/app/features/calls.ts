@@ -1,10 +1,24 @@
 // 통화. 상대가 수락하기 전에는 어떤 연결 정보도 오가지 않는다. 상태는 DB 에 있어 어느 프로세스에서든 이어받을 수 있다.
-import { CALL_GRACE_MS, CALL_RING_MS } from '../../config';
+import crypto from 'node:crypto';
+import { CALL_GRACE_MS, CALL_RING_MS, STUN_URLS, TURN_CREDENTIAL, TURN_SECRET, TURN_URLS, TURN_USERNAME } from '../../config';
 import * as db from '../../db';
 import * as push from '../../push';
-import type { CallKind, CallLog, PublicUser } from '../../../shared/types';
-import { enqueue, handle, io, requireUser, toUser, tooFast, userRoom, type S } from '../io';
+import type { CallKind, CallLog, IceServer, PublicUser } from '../../../shared/types';
+import { enqueue, handle, io, limit, listen, requireUser, toUser, tooFast, userRoom, type S } from '../io';
 import { AppError, newId } from '../validate';
+
+/** 통화를 잇는 데 쓸 서버들. 중계 서버의 암호는 하루만 쓸 수 있으므로 접속할 때뿐 아니라 통화할 때마다 새로 준다 */
+export function iceServersFor(uid: string): IceServer[] {
+  const list: IceServer[] = STUN_URLS.length ? [{ urls: STUN_URLS }] : [];
+  if (!TURN_URLS.length) return list;
+  if (TURN_SECRET) {
+    // coturn 의 use-auth-secret 방식
+    const username = `${Math.floor(Date.now() / 1000) + 24 * 3600}:${uid}`;
+    const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
+    list.push({ urls: TURN_URLS, username, credential });
+  } else if (TURN_USERNAME) list.push({ urls: TURN_URLS, username: TURN_USERNAME, credential: TURN_CREDENTIAL });
+  return list;
+}
 
 const ringTimers = new Map<string, NodeJS.Timeout>();
 /** 건 사람마다 알림 하나: 울리는 알림을 '부재중 전화'가 덮어쓴다 */
@@ -14,6 +28,16 @@ export const iconOf = (u: PublicUser) => (u.avatar ? { icon: u.avatar } : {});
 const callOf = async (id: unknown) => (typeof id === 'string' ? await db.calls.get(id) : undefined);
 const otherSocket = (call: db.CallRow, socketId: string) =>
   socketId === call.from_socket ? call.to_socket : socketId === call.to_socket ? call.from_socket : null;
+
+/** 통화를 잇는 데 쓰는 정보인가. 상대의 화면으로 그대로 가므로 모양과 크기를 본다 (글로만 이루어진 얕은 객체, 64KB 까지) */
+function isSignal(v: unknown): boolean {
+  if (typeof v !== 'object' || v === null || Array.isArray(v) || Buffer.isBuffer(v)) return false;
+  try {
+    return JSON.stringify(v).length <= 64_000;
+  } catch {
+    return false;
+  }
+}
 
 export function bind(socket: S) {
   const uid = socket.data.uid;
@@ -27,6 +51,9 @@ export function bind(socket: S) {
     if (!(await db.isFriend(uid, target.id)) && !(await db.getRoomBetween(uid, target.id))?.canFriend) {
       throw new AppError('서로 대화를 나눈 뒤에 통화할 수 있어요', 'chat_first');
     }
+    // 걸고 끊기를 되풀이해 벨과 부재중 알림으로 괴롭히지 못하게
+    limit(socket, `call:${target.id}`, 6, 60_000, '너무 자주 걸고 있어요. 잠시 뒤에 다시 걸어 주세요');
+    limit(socket, 'call', 30, 600_000, '너무 자주 걸고 있어요. 잠시 뒤에 다시 걸어 주세요');
     // 접속해 있지 않아도 알림을 켜 둔 상대라면 푸시로 벨을 울린다
     const reachable = (await db.online.has(target.id)) || (await db.listPushSubs(target.id)).length > 0;
     if (!reachable) throw new AppError('상대가 지금 접속해 있지 않아요');
@@ -38,7 +65,8 @@ export function bind(socket: S) {
 
     const from = (await db.getPublicUser(uid))!;
     toUser(target.id).emit('call:incoming', { callId: id, from, kind });
-    if (!(await db.online.watching(target.id))) {
+    const room = await db.getRoomBetween(uid, target.id);
+    if (!(await db.online.watching(target.id)) && !(room && (await db.isMuted(room.id, target.id)))) {
       const what = kind === 'video' ? '영상통화가 왔어요' : '음성통화가 왔어요';
       void push.pushToUser(
         target.id,
@@ -55,6 +83,7 @@ export function bind(socket: S) {
     io.to(call.from_socket).emit('call:accepted', { callId: call.id });
     // 같은 계정의 다른 기기에서는 벨을 멈춘다
     socket.to(userRoom(uid)).emit('call:closed', { callId: call.id, reason: 'elsewhere' });
+    return { iceServers: iceServersFor(uid) };
   });
 
   handle(socket, 'call:reject', async (d) => {
@@ -75,14 +104,14 @@ export function bind(socket: S) {
     const mine = call.from_id === uid;
     const other = mine ? call.to_socket : call.from_socket;
     if (other) io.to(other).emit('call:back', { callId: call.id });
-    return { peerGone: !!(mine ? call.to_gone_at : call.from_gone_at) };
+    return { peerGone: !!(mine ? call.to_gone_at : call.from_gone_at), iceServers: iceServersFor(uid) };
   });
 
   // 같은 줄에 세워 두어 보낸 차례대로 전해진다
-  socket.on('call:signal', (d: { callId?: string; data?: unknown }) => {
-    if (socket.data.gated || tooFast(uid, 'signal', 300, 10_000)) return;
+  listen(socket, 'call:signal', (d: { callId?: string; data?: unknown }) => {
+    if (tooFast(uid, 'signal', 300, 10_000) || !isSignal(d.data)) return;
     enqueue(socket, async () => {
-      const call = await callOf(d?.callId);
+      const call = await callOf(d.callId);
       if (!call || call.state !== 'active') return; // 수락 전에는 중계하지 않는다
       const target = otherSocket(call, socket.id);
       if (target) io.to(target).emit('call:signal', { callId: call.id, data: d.data });
@@ -127,6 +156,8 @@ async function logCall(call: db.CallRow, reason: Reason) {
   const r = await db.ensureRoom(newId(), call.from_id, call.to_id);
   const message = await db.addMessage(r.id, call.from_id, { kind: 'call', body: JSON.stringify(log) });
   if (!message) return;
+  // 받았거나 거절한 통화는 이미 아는 일이다. 안 읽은 대화로 세지 않는다
+  if (log.result !== 'missed') await db.readIfCaughtUp(r.id, call.to_id, message.id, message.createdAt);
   for (const id of [call.from_id, call.to_id]) toUser(id).emit('msg:new', { message, room: await db.getRoom(r.id, id) });
   if (log.result === 'missed' && !(await db.online.watching(call.to_id)) && !(await db.isMuted(r.id, call.to_id))) {
     const what = call.kind === 'video' ? '부재중 영상통화' : '부재중 전화';
@@ -165,7 +196,16 @@ export async function closeCallsBetween(x: string, y: string) {
 }
 
 /** 벨을 울리던 프로세스가 죽어 시간 초과를 놓친 전화와, 끊긴 채 돌아오지 않는 통화를 정리한다 */
+let adrift = new Set<string>();
 export async function sweepCalls() {
+  // 끊긴 것을 아무도 처리하지 못한 통화. 막 다시 붙은 연결은 접속 목록에 조금 늦게 적히므로 두 번 잇달아 보일 때만
+  const seen = new Set<string>();
+  for (const call of await db.calls.adrift()) {
+    seen.add(call.id);
+    if (!adrift.has(call.id)) continue;
+    for (const id of [call.from_socket, call.to_socket]) if (id && !(await db.online.hasSocket(id))) await db.calls.markGone(call.id, id);
+  }
+  adrift = seen;
   for (const call of await db.calls.stale(Date.now() - CALL_RING_MS - 5000)) await closeCall(call.id, 'timeout', 'ringing');
   for (const call of await db.calls.gone(Date.now() - CALL_GRACE_MS)) await closeCall(call.id, 'lost', 'gone');
 }

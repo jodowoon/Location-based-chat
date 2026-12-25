@@ -49,7 +49,7 @@ try {
     await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
     // 다른 사람이 말을 건다
     const s1 = await post('/api/auth/request', { phone: '01055550002' });
-    const v1 = await post('/api/auth/verify', { phone: '01055550002', code: s1.devCode });
+    const v1 = await post('/api/auth/verify', { phone: '01055550002', code: s1.devCode, requestId: s1.requestId });
     const b = await post('/api/auth/signup', { ticket: v1.ticket, nickname: '나래', birthDate: '1995-05-05', agree: { terms: true, privacy: true, location: true, age14: true } });
     const sock = io(local, { auth: { token: b.token }, transports: ['websocket'] });
     await new Promise((r) => sock.once('init', r));

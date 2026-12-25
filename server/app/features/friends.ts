@@ -3,7 +3,7 @@ import * as db from '../../db';
 import * as push from '../../push';
 import * as storage from '../../storage';
 import { REPORT_REASONS } from '../../../shared/types';
-import { handle, io, refreshUsers, requireRoom, requireUser, toUser, userRoom, type S } from '../io';
+import { handle, io, limit, refreshUsers, requireRoom, requireUser, toUser, userRoom, type S } from '../io';
 import { keepForReport } from '../media';
 import { AppError, cleanText, newId } from '../validate';
 import { closeCallsBetween, iconOf } from './calls';
@@ -41,6 +41,9 @@ export function bind(socket: S) {
       return { state: 'friends' };
     }
     if (await db.hasRequest(uid, target.id)) return { state: 'sent' };
+    // 보내고 거두기를 되풀이해 알림으로 괴롭히지 못하게
+    limit(socket, `friend:${target.id}`, 3, 3_600_000, '조금 전에 요청했어요. 나중에 다시 해 주세요');
+    limit(socket, 'friend', 60, 3_600_000, '친구 요청을 너무 많이 보냈어요. 잠시 뒤에 다시 해 주세요');
     await db.addRequest(uid, target.id);
     toUser(target.id).emit('friend:request', { from: await db.getPublicUser(uid) });
     socket.to(userRoom(uid)).emit('friend:sent', { userId: target.id });

@@ -12,6 +12,10 @@ const cache = new Map<string, Place[]>();
 const CACHE_MAX = 500;
 let chain: Promise<unknown> = Promise.resolve();
 let lastCall = 0;
+/** 차례를 기다리는 검색. 한 사람이 쏟아 내면 모두의 검색이 끝없이 밀리므로 줄을 짧게 둔다 */
+let waiting = 0;
+const MAX_WAITING = 5;
+export class SearchBusy extends Error {}
 
 async function fetchPlaces(query: string): Promise<Place[]> {
   const wait = lastCall + 1100 - Date.now();
@@ -55,6 +59,8 @@ export function searchPlaces(raw: string): Promise<Place[]> {
   const hit = cache.get(query);
   if (hit) return Promise.resolve(hit);
 
+  if (waiting >= MAX_WAITING) return Promise.reject(new SearchBusy());
+  waiting++;
   const job = chain.then(async () => {
     const again = cache.get(query);
     if (again) return again;
@@ -63,6 +69,6 @@ export function searchPlaces(raw: string): Promise<Place[]> {
     cache.set(query, places);
     return places;
   });
-  chain = job.catch(() => undefined);
+  chain = job.catch(() => undefined).finally(() => void waiting--);
   return job;
 }

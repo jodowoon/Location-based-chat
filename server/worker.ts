@@ -26,12 +26,10 @@ startJobs();
 process.on('message', async (m: { t?: string; users?: string[]; sockets?: string[] }) => {
   if (m?.t === 'worker-gone') {
     // 죽은 프로세스에 붙어 있던 연결의 뒤처리를 대신 한다
-    try {
-      for (const sid of m.sockets ?? []) await onSocketGone(sid);
-      for (const uid of m.users ?? []) await announceGone(uid);
-    } catch (e) {
-      console.error('[worker-gone]', e);
-    }
+    // 하나가 실패해도 나머지는 마저 한다
+    const failed = (e: unknown) => console.error('[worker-gone]', e);
+    for (const sid of m.sockets ?? []) await onSocketGone(sid).catch(failed);
+    for (const uid of m.users ?? []) await announceGone(uid).catch(failed);
   } else if (m?.t === 'resync') io.serverSideEmit('presence:hello');
   else if (m?.t === 'cert') {
     const pair = serverPair();
@@ -73,7 +71,8 @@ function shutdown() {
   if (closing) return;
   closing = true;
   // 연결을 끊으면 연결마다의 뒤처리(접속 상태·통화 정리)가 돌고, 화면은 곧 다른 프로세스나 새 서버로 다시 붙는다
-  io.disconnectSockets(true);
+  // 줄을 끊는 것이지 내보내는 것이 아니다 — '내보냄'으로 알리면 화면이 스스로 다시 붙지 않는다
+  for (const s of io.sockets.sockets.values()) s.conn.close();
   for (const s of servers) s.close();
   setTimeout(async () => {
     await db.flush().catch(() => undefined);
@@ -84,6 +83,8 @@ function shutdown() {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', () => undefined); // 주 프로세스가 차례로 끝낸다
 
+// 기다리지 않은 일 하나가 실패했다고 붙어 있는 모두를 끊지 않는다. 기록만 남긴다
+process.on('unhandledRejection', (e) => console.error(`[작업 ${WORKER_SLOT}] 기다리지 않은 일이 실패함`, e));
 process.on('uncaughtException', (e) => {
   // 주 프로세스가 먼저 끝났다 — 알릴 곳이 없으니 조용히 따라 끝낸다
   if (!process.connected || (e as NodeJS.ErrnoException).code === 'EPIPE') process.exit(0);

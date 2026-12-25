@@ -4,7 +4,7 @@ import * as db from '../db';
 import * as presence from '../presence';
 import { INTERESTS, NEARBY_RADIUS_M, USERS_MIN_ZOOM } from '../../shared/types';
 import type { Cluster, MapDelta, MapView, NearbyPerson, Visibility } from '../../shared/types';
-import { friendsOf, handle, hasLocalSocket, hiddenOf, io, limit, localSockets, tooFast, userRoom, visibilityOf, type S } from './io';
+import { friendsOf, handle, hasLocalSocket, hiddenOf, io, limit, listen, localSockets, tooFast, userRoom, visibilityOf, type S } from './io';
 import { AppError, requirePoint, toPoint } from './validate';
 
 /** 두 지점 사이의 거리(m) */
@@ -83,9 +83,16 @@ function pushUsers(socket: S, view: MapView) {
   if (reset || delta.up.length || delta.rm.length || mv.length) socket.emit('map:delta', delta);
 }
 
+/** 묶음 숫자를 세는 가장 작은 칸(도) */
+const CLUSTER_CELL = 0.02;
+
 function pushClusters(socket: S, view: MapView) {
   const canSee = sightOf(socket.data.uid, view.tags);
-  const cell = Math.max(view.n - view.s, view.e - view.w) / 6 || 1;
+  // 칸은 정해 둔 몇 가지 크기만 쓰고, 자리는 그 칸의 1/4 단위로 맞춘다. 화면을 아주 좁게 달라고 해도 칸은 약 2km 보다 작아지지 않는다 —
+  // 그러지 않으면 "1명"짜리 묶음의 자리가 곧 그 사람의 정확한 위치라, 들여다본 칸 수를 세는 아래의 제한이 소용없다
+  const step = Math.max(0, Math.round(Math.log2(Math.max(view.n - view.s, view.e - view.w) / 6 / CLUSTER_CELL)) || 0);
+  const cell = CLUSTER_CELL * 2 ** step;
+  const snap = (x: number) => (Math.floor(x / (cell / 4)) + 0.5) * (cell / 4);
   const acc = new Map<string, [number, number, number]>();
   presence.forEachIn(view, (e) => {
     if (!canSee(e)) return;
@@ -97,7 +104,7 @@ function pushClusters(socket: S, view: MapView) {
       a[2]++;
     } else acc.set(key, [e.lat, e.lng, 1]);
   });
-  const clusters: Cluster[] = [...acc.values()].map(([la, ln, c]) => [la / c, ln / c, c]);
+  const clusters: Cluster[] = [...acc.values()].map(([la, ln, c]) => [snap(la / c), snap(ln / c), c]);
   socket.data.mode = 'clusters';
   socket.data.sent.clear();
   socket.emit('map:clusters', { clusters });
@@ -180,28 +187,35 @@ export function bind(socket: S) {
       });
     }
     if (presence.get(uid)) {
-      presence.setLocation(uid, p.lat, p.lng, vis);
+      presence.setLocation(uid, p.lat, p.lng, vis, socket.data.phone);
       return;
     }
     void db.getPublicUser(uid).then((me) => {
       // 읽는 사이에 비공개로 바꿨거나 나갔으면 올리지 않는다
       const still = visibilityOf.get(uid);
-      if (me && still && still !== 'none' && socket.connected) presence.setLocation(uid, p.lat, p.lng, still, me);
+      if (me && still && still !== 'none' && socket.connected) presence.setLocation(uid, p.lat, p.lng, still, socket.data.phone, me);
     }, () => undefined);
   }
 
-  socket.on('loc:update', (d: { lat?: unknown; lng?: unknown }) => {
+  listen(socket, 'loc:update', (d: { lat?: unknown; lng?: unknown }) => {
     // 접속하자마자 온 위치는 차단·친구 목록을 다 읽은 다음에 처리한다
     if (socket.data.ready) onLocation(d);
     else socket.data.queue = socket.data.queue.then(() => onLocation(d));
   });
 
+  // 위치 권한을 껐다. 마지막 자리에 남겨 두지 않고 곧바로 내린다
+  listen(socket, 'loc:stop', () => {
+    if (!socket.data.locOn) return; // 위치를 알려 준 적이 없는 기기가 다른 기기의 위치까지 내리지 않게
+    endLocLog(socket);
+    if ([...localSockets(uid)].some((s) => s.data.locOn)) return;
+    presence.remove(uid);
+  });
+
   let waiting: NodeJS.Timeout | null = null;
   let drawn: MapView | null = null;
-  socket.on('map:view', (d: Partial<MapView>) => {
-    if (socket.data.gated) return;
-    const v = [d?.s, d?.w, d?.n, d?.e, d?.zoom].map(Number);
-    if (v.some((x) => !Number.isFinite(x))) return;
+  listen(socket, 'map:view', (d: Partial<MapView>) => {
+    const v = [d.s, d.w, d.n, d.e, d.zoom] as number[];
+    if (!v.every(Number.isFinite)) return; // 숫자가 아닌 것(글자, 객체)도 여기서 걸린다
     let [s, w, n, e] = v;
     s = Math.max(-90, s);
     n = Math.min(90, n);

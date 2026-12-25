@@ -5,7 +5,7 @@ import * as push from '../../push';
 import * as storage from '../../storage';
 import { HISTORY_PAGE, MESSAGE_MAX, REACTIONS, VOICE_MAX_SEC } from '../../../shared/types';
 import type { Message } from '../../../shared/types';
-import { audience, counters, emitTo, handle, hiddenOf, io, limit, peerOf, requireRoom, requireUser, toUser, tooFast, userRoom, type S } from '../io';
+import { audience, counters, emitTo, handle, hiddenOf, io, limit, listen, peerOf, requireRoom, requireUser, toUser, tooFast, userRoom, type S } from '../io';
 import { saveChatPhoto, saveVoice } from '../media';
 import { AppError, chars, newId } from '../validate';
 import { iconOf } from './calls';
@@ -57,6 +57,7 @@ export function bind(socket: S) {
     const peer = await requireUser(d.peerId);
     if (peer.id === uid) throw new AppError('나에게는 대화를 걸 수 없어요');
     if (await db.isBlockedEither(uid, peer.id)) throw new AppError('대화할 수 없는 상대예요');
+    if (!(await db.getRoomBetween(uid, peer.id))) limit(socket, 'open', 60, 3_600_000, '새 대화를 너무 많이 열었어요. 잠시 뒤에 다시 해 주세요');
     const r = await db.ensureRoom(newId(), uid, peer.id);
     const room = await db.getRoom(r.id, uid);
     // 같은 계정의 다른 기기에도 방이 생기게
@@ -113,7 +114,12 @@ export function bind(socket: S) {
       if (target?.roomId === r.id && !['system', 'deleted'].includes(target.kind)) m.replyTo = target.id;
     }
 
-    const message = await db.addMessage(r.id, uid, m);
+    const message = await db.addMessage(r.id, uid, m).catch(async (e) => {
+      // 저장하는 사이에 방이 사라졌다. 방금 올린 사진·음성이 주인 없이 남지 않게 지운다
+      if (m.kind !== 'text') storage.remove(m.body);
+      if (!(await db.getRoomInfo(r.id))) throw new AppError('사라진 대화방이에요');
+      throw e;
+    });
     if (!message) {
       // 같은 메시지가 다른 연결로 간발의 차이로 먼저 들어왔다
       if (m.kind !== 'text') storage.remove(m.body);
@@ -159,8 +165,8 @@ export function bind(socket: S) {
     toMyOthers().emit('room:read', { roomId: r.id });
   });
 
-  socket.on('typing', async (d: { roomId?: unknown }) => {
-    if (socket.data.gated || typeof d?.roomId !== 'string' || tooFast(uid, 'typing', 20, 10_000)) return;
+  listen(socket, 'typing', async (d: { roomId?: unknown }) => {
+    if (typeof d.roomId !== 'string' || tooFast(uid, 'typing', 20, 10_000)) return;
     const members = await db.roomMemberIds(d.roomId).catch((): string[] => []);
     if (!members.includes(uid)) return;
     const to = members.filter((id) => id !== uid && !hiddenOf.get(uid)?.has(id));

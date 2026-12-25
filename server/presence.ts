@@ -23,6 +23,8 @@ export interface Entry {
   pv: number;
   /** 이 프로세스에 붙은 기기가 알려 준 위치인가 (아니면 다른 프로세스가 전해 준 것) */
   local: boolean;
+  /** 휴대폰이 알려 준 위치인가 */
+  phone: boolean;
 }
 
 interface Full {
@@ -33,6 +35,7 @@ interface Full {
   at: number;
   vis: Shown;
   p: PublicUser;
+  phone: boolean;
 }
 
 /** 프로세스끼리 주고받는 변경 묶음 */
@@ -107,19 +110,25 @@ function put(f: Full, local: boolean): void {
     e.on = f.on;
     e.at = f.at;
     e.vis = f.vis;
+    e.phone = f.phone;
     e.local = local;
   }
   place(e, keyOf(f.lat, f.lng));
 }
 
+/** 휴대폰에서 온 위치를 다른 기기의 것보다 앞세우는 시간 */
+const PHONE_FIRST_MS = 60_000;
+
 /** 이 프로세스에 붙은 사람의 위치가 왔다. 처음 보는 사람이면 profile 이 있어야 한다 */
-export function setLocation(id: string, lat: number, lng: number, vis: Shown, profile?: PublicUser): void {
+export function setLocation(id: string, lat: number, lng: number, vis: Shown, phone: boolean, profile?: PublicUser): void {
   const e = entries.get(id);
   const p = e?.p ?? profile;
   if (!p) return;
+  // 집에 켜 둔 컴퓨터와 들고 나간 휴대폰이 번갈아 덮어써 지도에서 두 곳을 오가지 않게, 휴대폰이 알려 오는 동안에는 그것만 믿는다
+  if (!phone && e?.phone && e.on && Date.now() - e.at < PHONE_FIRST_MS) return;
   // 다른 프로세스가 이 사람을 모를 수 있을 때는 프로필까지 통째로, 이미 알 때는 자리만 보낸다
-  const known = !!e && e.local && e.on && e.vis === vis;
-  const full: Full = { id, lat, lng, on: true, at: Date.now(), vis, p };
+  const known = !!e && e.local && e.on && e.vis === vis && e.phone === phone;
+  const full: Full = { id, lat, lng, on: true, at: Date.now(), vis, p, phone };
   put(full, true);
   if (known && !outFull.has(id)) outLoc.set(id, [lat, lng]);
   else outFull.set(id, full);
@@ -130,7 +139,7 @@ export function setVisibility(id: string, vis: Shown): void {
   const e = entries.get(id);
   if (!e || e.vis === vis) return;
   e.vis = vis;
-  outFull.set(id, { id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis, p: e.p });
+  outFull.set(id, { id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis, p: e.p, phone: e.phone });
 }
 
 export function setOnline(id: string, on: boolean, relay = true): void {
@@ -173,7 +182,7 @@ export function applyRemote(w: Wire): void {
   }
   for (let i = 0; i + 2 < w.loc.length; i += 3) {
     const e = entries.get(w.loc[i] as string);
-    if (e) put({ id: e.id, lat: w.loc[i + 1] as number, lng: w.loc[i + 2] as number, on: true, at: now, vis: e.vis, p: e.p }, false);
+    if (e) put({ id: e.id, lat: w.loc[i + 1] as number, lng: w.loc[i + 2] as number, on: true, at: now, vis: e.vis, p: e.p, phone: e.phone }, false);
   }
   for (const id of w.on) setOnline(id, true, false);
   for (const id of w.off) setOnline(id, false, false);
@@ -186,7 +195,7 @@ export function* snapshotLocal(size = 1000): Generator<Wire> {
   const wire = (): Wire => ({ loc: [], on: [], off: [], rm: [], prof: [], full });
   for (const e of entries.values()) {
     if (!e.local) continue;
-    full.push({ id: e.id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis: e.vis, p: e.p });
+    full.push({ id: e.id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis: e.vis, p: e.p, phone: e.phone });
     if (full.length >= size) {
       yield wire();
       full = [];
@@ -219,11 +228,14 @@ export function forEachIn(box: Box, fn: (e: Entry) => void): void {
   }
 }
 
-/** 접속이 끊긴 지 오래된 사람을 지도에서 걷어 낸다 */
+/**
+ * 접속이 끊겼거나 위치가 끊긴 지 오래된 사람을 지도에서 걷어 낸다. 접속해 있어도 위치가 오지 않으면(휴대폰은 끄고 위치 권한이 없는
+ * 컴퓨터만 켜 둔 때) 예전 자리에 계속 있는 것처럼 보이면 안 된다
+ */
 export function sweep(maxOfflineMs: number): void {
   const now = Date.now();
   for (const e of entries.values()) {
-    if (!e.on && e.at < now - maxOfflineMs) remove(e.id, false); // 모든 프로세스가 같은 기준으로 각자 걷어 낸다
+    if (e.at < now - maxOfflineMs) remove(e.id, false); // 모든 프로세스가 같은 기준으로 각자 걷어 낸다
     else if (e.p.statusUntil && e.p.statusUntil <= now) setProfile(e.id, { ...e.p, status: '', statusUntil: 0 }, false); // 시간이 지난 상태 글
   }
 }

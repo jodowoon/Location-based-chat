@@ -178,7 +178,7 @@ export interface Account {
 export async function register(nickname: string, phone = newPhone(), birthDate = CONSENT.birthDate, agent = 'node'): Promise<Account> {
   const ua = { 'User-Agent': agent };
   const sent = await post('/api/auth/request', { phone });
-  const verified = await post('/api/auth/verify', { phone, code: sent.body.devCode }, ua);
+  const verified = await post('/api/auth/verify', { phone, code: sent.body.devCode, requestId: sent.body.requestId }, ua);
   if (verified.body.token) return verified.body;
   return (await post('/api/auth/signup', { ticket: verified.body.ticket, nickname, agree: AGREE, birthDate }, ua)).body;
 }
