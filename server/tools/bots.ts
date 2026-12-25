@@ -113,7 +113,21 @@ for (let i = 0; i < count; i++) {
 // 사람 곁으로: 봇 아닌 사람이 지도에 나타나면 그 사람 주변으로 옮겨 간다
 if (NEAR) {
   const watcher = io(BASE, { auth: { token: tokens[0] }, transports: ['websocket'] });
-  const look = () => watcher.emit('map:view', { s: -90, w: -180, n: 90, e: 180, zoom: 18 });
+  // 온 나라를 한꺼번에 확대해 볼 수는 없다. 멀리서 숫자 묶음을 보고, 묶음마다 조금씩 좁혀 가며 들여다본다
+  let clusters: [number, number, number][] = [];
+  watcher.on('map:clusters', (d: { clusters: typeof clusters }) => (clusters = d.clusters));
+  const look = async (lat: number, lng: number, half: number): Promise<void> => {
+    const close = half < 0.2;
+    clusters = [];
+    watcher.emit('map:view', { s: lat - half, w: lng - half, n: lat + half, e: lng + half, zoom: close ? 15 : 5 });
+    await new Promise((r) => setTimeout(r, 700));
+    // 서버는 화면을 여섯 칸으로 나눠 묶는다. 묶음의 가운데에서 한 칸 안에 그 사람들이 있다
+    if (!close) for (const [y, x] of clusters.slice(0, 6)) await look(y, x, half / 3);
+  };
+  const patrol = async () => {
+    await look(36, 128, 4.2);
+    setTimeout(patrol, 10_000);
+  };
   const gather = (id: string, lat: number, lng: number) => {
     if (botIds.has(id) || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
     if (Math.hypot(lat - lat0, lng - lng0) < 0.006) return; // 이미 곁에 있다
@@ -122,8 +136,7 @@ if (NEAR) {
     for (const move of movers) move();
     console.log(`사람이 ${lat.toFixed(4)}, ${lng.toFixed(4)} 에 있어 그 주변으로 모였어요`);
   };
-  watcher.on('init', () => setTimeout(look, 3000));
-  setInterval(look, 20_000);
+  watcher.once('init', () => setTimeout(patrol, 3000));
   watcher.on('map:delta', (d: { up?: { id: string; lat: number; lng: number; on: boolean }[]; mv?: (string | number)[] }) => {
     for (const u of d.up ?? []) if (u.on) gather(u.id, u.lat, u.lng);
     const mv = d.mv ?? [];
