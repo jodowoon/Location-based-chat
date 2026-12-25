@@ -303,7 +303,7 @@ try {
   await shot(a, '45-로그인기기.png');
   await a.locator('.devices .chip').first().tap();
   ok('다른 기기를 로그아웃시키면 그 기기는 처음 화면으로 간다', await seen(a2.locator('#phone')));
-  ok('내 기기는 그대로 쓸 수 있다', (await a.locator('.devices .row').count()) === 1);
+  ok('내 기기는 그대로 쓸 수 있다', await a.waitForFunction(() => document.querySelectorAll('.devices .row').length === 1, null, { timeout: 5000 }).then(() => true, () => false));
   await a.touchscreen.tap(195, 60);
 
   // ── 화면 오류 수집

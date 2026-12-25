@@ -15,7 +15,7 @@ import { clientIp, counter, getHttpsPort, hostOk, isNearby, isPlainLan, isSecure
 import { bindInstall } from './install';
 import { kickSessions } from './io';
 import { warn } from './security';
-import { AppError, cleanNickname, deviceName, newId, requireAgreement, requireBirthDate, sha256 } from './validate';
+import { AppError, cleanNickname, deviceName, newId, requireAgreement, requireBirthDate, sha256, dropNul } from './validate';
 
 export const app = express();
 app.disable('x-powered-by');
@@ -85,6 +85,10 @@ app.use((req, res, next) => {
 });
 app.use(compression());
 app.use(express.json({ limit: '32kb' }));
+app.use((req, _res, next) => {
+  dropNul(req.body);
+  next();
+});
 bindInstall(app);
 
 app.get('/healthz', async (_req, res) => {
@@ -210,7 +214,7 @@ app.post(
   authRoute(async (req) => {
     const userId = await auth.peekPinTicket(req.body?.ticket);
     const resetAt = await auth.askPinReset(userId);
-    warn(userId, "누군가 2단계 비밀번호를 초기화해 달라고 했어요. 본인이 아니면 내 정보의 '2단계 비밀번호'에서 새로 정해 주세요.");
+    warn(userId, "누군가 2단계 비밀번호를 초기화해 달라고 했어요. 본인이 아니면 내 정보의 '2단계 비밀번호'에서 취소하세요.");
     return { resetAt };
   }),
 );
@@ -274,7 +278,7 @@ app.get('/api/geocode', async (req, res) => {
     const session = await whoIs(req);
     if (!session) return void res.status(401).json({ error: '로그인이 필요해요', places: [] });
     if (hits.add(`geo:${session.me.id}`) > 30) return void res.status(429).json({ error: '검색을 너무 자주 하고 있어요. 잠시만요', places: [] });
-    res.json({ places: await searchPlaces(String(req.query.q ?? '')) });
+    res.json({ places: await searchPlaces(dropNul(String(req.query.q ?? ''))) });
   } catch (e) {
     if (e instanceof SearchBusy) res.status(429).json({ error: '지금 검색하는 사람이 많아요. 잠시 뒤에 다시 해 주세요', places: [] });
     else res.status(502).json({ error: '지금은 검색할 수 없어요', places: [] });

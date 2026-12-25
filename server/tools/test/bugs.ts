@@ -116,6 +116,16 @@ export async function bugs(stage: Stage) {
   await sleep(1500);
   check('위치 권한을 끄면 지도에서 곧바로 내려간다', spotOf(c, b.id) === null, spotOf(c, b.id));
   phone.close();
+  const moving = await connect(b.token, b.id);
+  moving.socket.emit('loc:update', HERE);
+  await sleep(1300);
+  const shown = spotOf(c, b.id) !== null;
+  moving.socket.close();
+  const resumed = await connect(b.token, b.id);
+  resumed.socket.emit('loc:stop');
+  await sleep(1500);
+  check('끊겼다 다시 이어진 직후에 권한을 꺼도 내려간다', shown && spotOf(c, b.id) === null, [shown, spotOf(c, b.id)]);
+  resumed.socket.close();
 
   console.log('프로필을 두 기기에서 함께 고칠 때');
   const pc = await connect(b.token, b.id);

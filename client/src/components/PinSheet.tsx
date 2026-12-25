@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { PIN_LENGTH, type Me } from '../../../shared/types';
 import { ask } from '../socket';
 import { openSheet, toast, useStore } from '../store';
+import { fmtDateTime } from '../util';
 import Sheet from './Sheet';
 
 /** 숫자만 받는 비밀번호 칸 */
@@ -28,6 +29,7 @@ export default function PinSheet() {
   const has = useStore((s) => !!s.me?.hasPin);
   // 운영자가 처음 정할 때는 서버를 다루는 사람만 아는 번호를 함께 넣는다
   const needsSetup = useStore((s) => !!s.me?.isAdmin && !s.me.hasPin);
+  const resetAt = useStore((s) => s.me?.pinResetAt ?? null);
   const [setup, setSetup] = useState('');
   const [current, setCurrent] = useState('');
   const [pin, setPin] = useState('');
@@ -58,6 +60,14 @@ export default function PinSheet() {
         새 기기에서 로그인할 때 문자 인증 다음에 한 번 더 물어요. 누가 내 번호나 문자를 가로채도 들어올 수 없어요. 생일이나 전화번호 뒷자리는
         피해 주세요.
       </p>
+      {has && resetAt && (
+        <div className="pin-reset" role="alert">
+          <p>누군가 비밀번호 초기화를 부탁해서 {fmtDateTime(resetAt)}에 비밀번호가 풀려요. 본인이 한 일이 아니면 취소하세요.</p>
+          <button className="btn primary wide" disabled={busy} onClick={() => run('pin:keep', {}, '초기화를 취소했어요. 비밀번호는 그대로예요')}>
+            초기화 취소
+          </button>
+        </div>
+      )}
       <form
         onSubmit={(e) => {
           e.preventDefault();

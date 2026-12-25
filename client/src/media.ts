@@ -1,6 +1,7 @@
 // 대화 속 사진과 음성. 로그인한 사람만 받을 수 있으므로 주소를 그대로 쓰지 않고, 받아 와서 이 기기 안의 주소로 바꿔 보여 준다.
 import { useEffect, useState } from 'react';
 import type { Message } from '../../shared/types';
+import { useStore } from './store';
 
 const loading = new Map<string, Promise<string>>();
 const ready = new Map<string, string>();
@@ -14,7 +15,7 @@ export function mediaUrl(url: string): Promise<string> {
   if (!job) {
     job = fetch(url)
       .then((res) => {
-        if (!res.ok) throw new Error(res.status === 404 ? '사라진 파일이에요' : '파일을 불러오지 못했어요');
+        if (!res.ok) throw Object.assign(new Error('파일을 불러오지 못했어요'), { gone: res.status === 404 });
         return res.blob();
       })
       .then((blob) => {
@@ -56,8 +57,13 @@ export function forgetMedia(messages: Message[] | undefined) {
 
 export const forgetAllMedia = () => [...loading.keys()].forEach(forget);
 
-/** 보여 줄 주소. 받는 중이면 null, 받지 못하면 'error' */
-export function useMedia(url: string | null): string | null | 'error' {
+/** 받지 못한 것을 눌렀을 때: 다시 받아 본다 */
+export const retryMedia = () => useStore.setState((s) => ({ mediaTry: s.mediaTry + 1 }));
+
+/** 보여 줄 주소. 받는 중이면 null, 이미 지워졌으면 'gone', 연결 때문에 받지 못했으면 'error'(다시 이어지면 스스로 다시 받는다) */
+export function useMedia(url: string | null): string | null | 'error' | 'gone' {
+  const connected = useStore((s) => s.connected);
+  const tries = useStore((s) => s.mediaTry);
   const known = url ? (isPrivate(url) ? (ready.get(url) ?? null) : url) : null;
   const [got, setGot] = useState<{ url: string; local: string } | null>(null);
   useEffect(() => {
@@ -65,11 +71,11 @@ export function useMedia(url: string | null): string | null | 'error' {
     let alive = true;
     mediaUrl(url).then(
       (local) => alive && setGot({ url, local }),
-      () => alive && setGot({ url, local: 'error' }),
+      (e: { gone?: boolean }) => alive && setGot({ url, local: e.gone ? 'gone' : 'error' }),
     );
     return () => {
       alive = false;
     };
-  }, [url, known]);
+  }, [url, known, connected, tries]);
   return known ?? (got && got.url === url ? got.local : null);
 }

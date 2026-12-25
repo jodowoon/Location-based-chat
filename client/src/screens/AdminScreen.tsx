@@ -526,7 +526,7 @@ function Words() {
 
 function EvidencePhoto({ url }: { url: string }) {
   const src = useMedia(url);
-  return src === 'error' ? <span className="muted">사진을 불러오지 못했어요</span> : src ? <img src={src} alt="신고에 붙은 사진" /> : null;
+  return src === 'error' || src === 'gone' ? <span className="muted">{src === 'gone' ? '지워진 사진이에요' : '사진을 불러오지 못했어요'}</span> : src ? <img src={src} alt="신고에 붙은 사진" /> : null;
 }
 
 /** 사용자 화면에서 난 오류. 고친 뒤에 지우면 다시 났을 때 새로 올라온다 */

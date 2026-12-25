@@ -18,10 +18,12 @@ import Avatar from '../components/Avatar';
 import MembersSheet from '../components/MembersSheet';
 import MessageSheet from '../components/MessageSheet';
 import { Recorder, VoiceBubble } from '../components/Voice';
-import { useMedia } from '../media';
+import { useBack } from '../back';
+import { retryMedia, useMedia } from '../media';
 import { retry } from '../outbox';
 import { canRecord } from '../voice';
 import { IconAlert, IconBack, IconBellOff, IconClose, IconImage, IconLock, IconMic, IconMore, IconPhone, IconSend, IconSmile, IconUserPlus, IconVideo } from '../icons';
+import { closeRoomAlerts } from '../push';
 import { loadOlder, send } from '../socket';
 import { closeRoom, confirmDialog, dropUnsent, friendStateOf, openPhoto, openProfile, openReport, openSheet, patchRoom, serverNow, useStore, type AnyMessage } from '../store';
 import { callText, emojiOnly, faceOf, fmtDay, fmtTime, linkParts, nameOf, parseCall, previewOf } from '../util';
@@ -86,16 +88,35 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
     before.current = { id: firstId, height: el.scrollHeight };
   }, [count, firstId, landed, peerTyping, friendState, room?.canFriend, reply]);
 
+  // 자판이 올라오거나 이모티콘 창이 열려 목록이 짧아져도 맨 아래를 보고 있었다면 그대로 맨 아래를 본다
+  const shown = !!room;
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const watch = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [shown]);
+
+  useBack(menu, () => setMenu(false));
+  useBack(emoji, () => setEmoji(false));
+  useBack(recording, () => setRecording(false));
+  useBack(!!picked, () => setPicked(null));
+
   // 화면으로 돌아오면 그동안 온 대화를 읽음 처리
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
+      void closeRoomAlerts(roomId, peerId);
       send('msg:read', { roomId });
       patchRoom(roomId, { unread: 0 });
     };
+    void closeRoomAlerts(roomId, peerId);
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [roomId]);
+  }, [roomId, peerId]);
 
   if (!room) return null;
   const peer = room.peer;
@@ -609,7 +630,14 @@ const Body = memo(
 
 function Photo({ url, alt, onLoad }: { url: string; alt: string; onLoad: () => void }) {
   const src = useMedia(url);
-  if (src === 'error') return <p className="bubble deleted">사진을 불러오지 못했어요</p>;
+  if (src === 'gone') return <p className="bubble deleted">사라진 사진이에요</p>;
+  if (src === 'error') {
+    return (
+      <button className="bubble deleted" onClick={retryMedia}>
+        사진을 불러오지 못했어요. 눌러서 다시 받기
+      </button>
+    );
+  }
   return (
     <button className="photo-bubble" aria-label="사진 크게 보기" onClick={() => openPhoto(url)}>
       {src ? <img src={src} alt={alt} draggable={false} onLoad={onLoad} /> : <span className="photo-wait" />}

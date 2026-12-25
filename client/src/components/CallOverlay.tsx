@@ -34,7 +34,9 @@ export default function CallOverlay() {
   const kindLabel = video ? '영상통화' : '음성통화';
   const statusText =
     call.phase === 'incoming'
-      ? `${kindLabel}가 왔어요`
+      ? call.answering
+        ? '연결하는 중'
+        : `${kindLabel}가 왔어요`
       : call.phase === 'outgoing'
         ? '상대가 수락하기를 기다리는 중'
         : call.link === 'me'
@@ -70,7 +72,7 @@ export default function CallOverlay() {
             <IconHangup size={30} />
             <span>거절</span>
           </button>
-          <button className="call-btn accept" onClick={acceptCall}>
+          <button className="call-btn accept" disabled={call.answering} onClick={acceptCall}>
             {video ? <IconVideo size={28} /> : <IconPhone size={28} />}
             <span>수락</span>
           </button>

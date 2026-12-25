@@ -3,7 +3,7 @@ import { blockUser, removeFriend, startChat } from '../actions';
 import { startCall } from '../call';
 import { IconChat, IconPhone, IconVideo } from '../icons';
 import { ask } from '../socket';
-import { canCallOf, closeProfile, confirmDialog, friendStateOf, openReport, serverNow, statusOf, updateUser, useStore } from '../store';
+import { canCallOf, closeProfile, confirmDialog, friendStateOf, openReport, serverNow, statusOf, toast, updateUser, useStore } from '../store';
 import { fmtAgo } from '../util';
 import Avatar from './Avatar';
 import { TagList } from './Tags';
@@ -12,7 +12,7 @@ export default function ProfileSheet() {
   const user = useStore((s) => s.profile);
   const friendState = useStore((s) => (s.profile ? friendStateOf(s, s.profile.id) : 'none'));
   const canCall = useStore((s) => (s.profile ? canCallOf(s, s.profile.id) : false));
-  const [status, setStatus] = useState<{ online: boolean; lastSeenAt: number | null } | null>(null);
+  const [status, setStatus] = useState<{ online: boolean; lastSeenAt: number | null } | 'unknown' | null>(null);
   const userId = user?.id;
 
   useEffect(() => {
@@ -25,7 +25,12 @@ export default function ProfileSheet() {
         setStatus({ online: res.online, lastSeenAt: res.lastSeenAt });
         if (res.user) updateUser(res.user);
       })
-      .catch(() => alive && closeProfile());
+      .catch((e: Error & { code?: string }) => {
+        if (!alive) return;
+        if (e.code === 'offline') return setStatus('unknown');
+        toast(e.message, 'error');
+        closeProfile();
+      });
     return () => {
       alive = false;
     };
@@ -33,8 +38,11 @@ export default function ProfileSheet() {
 
   if (!user) return null;
 
+  const online = status !== null && status !== 'unknown' && status.online;
   const statusText = !status
     ? ' '
+    : status === 'unknown'
+    ? '연결이 끊겨 접속 여부를 알 수 없어요'
     : status.online
       ? '지금 접속 중'
       : status.lastSeenAt
@@ -45,12 +53,12 @@ export default function ProfileSheet() {
     <div className="scrim" onClick={closeProfile}>
       <section className="sheet profile-sheet" role="dialog" aria-modal="true" aria-label={`${user.nickname} 프로필`} onClick={(e) => e.stopPropagation()}>
         <span className="sheet-grip" />
-        <Avatar user={user} size={92} online={status?.online} />
+        <Avatar user={user} size={92} online={online} />
         <h2>
           {user.nickname}
           {friendState === 'friends' && <span className="tag">친구</span>}
         </h2>
-        <p className={`profile-status${status?.online ? ' on' : ''}`}>{statusText}</p>
+        <p className={`profile-status${online ? ' on' : ''}`}>{statusText}</p>
         {statusOf(user) && <p className="status-bubble">{statusOf(user)}</p>}
         <p className={`profile-bio${user.bio ? '' : ' blank'}`}>{user.bio || (statusOf(user) ? '' : '아직 소개를 쓰지 않았어요')}</p>
         <TagList tags={user.tags} />

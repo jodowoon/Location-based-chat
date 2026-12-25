@@ -1887,6 +1887,12 @@ button:disabled {
   font-size: 14px;
 }
 
+.splash p {
+  max-width: 280px;
+  text-align: center;
+  line-height: 1.6;
+}
+
 .splash-dot {
   width: 22px;
   height: 22px;
@@ -3610,6 +3616,24 @@ button:disabled {
   margin: 0 0 12px;
   color: var(--rose);
   font-size: 13.5px;
+}
+
+.pin-reset {
+  margin: 0 0 18px;
+  padding: 14px 16px 16px;
+  border-radius: 14px;
+  background: var(--rose-soft, rgba(222, 62, 98, 0.1));
+}
+
+.pin-reset p {
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+button.bubble.deleted {
+  text-align: left;
 }
 
 .admin-gate {

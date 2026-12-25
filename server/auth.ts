@@ -128,7 +128,7 @@ export async function issueTicket(v: VerifiedPhone, userId: string | null = null
   return ticket;
 }
 
-const staleTicket = () => new AuthError('인증한 지 오래됐어요. 처음부터 다시 해 주세요');
+const staleTicket = () => new AuthError('인증한 지 오래됐어요. 처음부터 다시 해 주세요', 400, 'stale');
 
 async function findTicket(ticket: unknown) {
   const t = typeof ticket === 'string' ? await authStore.getTicket(ticketHash(ticket)) : undefined;

@@ -2,11 +2,10 @@
 import type { InitPayload, Me, NotifyPrefs, PublicUser, ReplyRef, ReportReason, Room, Visibility } from '../../shared/types';
 import * as st from './store';
 import { toast, useStore } from './store';
-import { clearOutbox, enqueue } from './outbox';
-import { ask, connectSocket, disconnectSocket, loadHistory } from './socket';
+import { enqueue } from './outbox';
+import { ask, connectSocket, endSession, loadHistory } from './socket';
 import { resizePhoto } from './util';
-import { resendLocation, stopGeo } from './geo';
-import { releaseDevice } from './push';
+import { resendLocation } from './geo';
 
 const fail = (e: unknown) => toast((e as Error).message, 'error');
 
@@ -31,13 +30,14 @@ function signIn() {
   connectSocket();
 }
 
-export type CodeSent = { expiresInSec: number; resendInSec: number; devCode?: string };
+export type CodeSent = { requestId: string; expiresInSec: number; resendInSec: number; devCode?: string };
 
-export async function requestCode(phone: string): Promise<CodeSent | { error: string }> {
-  return (await post('/api/auth/request', { phone })).data;
+/** 다시 받을 때는 앞서 받은 requestId 를 함께 보내, 늦게 온 첫 문자의 번호가 아니라 새 번호만 쓰게 한다 */
+export async function requestCode(phone: string, requestId?: string): Promise<CodeSent | { error: string }> {
+  return (await post('/api/auth/request', { phone, requestId })).data;
 }
 
-export type Entered = { state: 'in' } | { ticket: string } | { pinTicket: string; resetAt: number | null } | { error: string };
+export type Entered = { state: 'in' } | { ticket: string } | { pinTicket: string; resetAt: number | null } | { error: string; code?: string };
 
 /** 서버의 답이 "들어왔다"면 연결까지 하고, 더 물어볼 것이 남았으면 그대로 돌려준다 */
 async function enter(path: string, body: object): Promise<Entered> {
@@ -49,17 +49,17 @@ async function enter(path: string, body: object): Promise<Entered> {
 }
 
 /** 이미 가입한 번호면 바로 들어가거나('in') 2단계 비밀번호를 넣을 표를, 처음이면 닉네임을 정할 표를 받는다 */
-export const verifyCode = (phone: string, code: string) => enter('/api/auth/verify', { phone, code });
+export const verifyCode = (phone: string, code: string, requestId: string) => enter('/api/auth/verify', { phone, code, requestId });
 export const enterPin = (ticket: string, pin: string) => enter('/api/auth/pin', { ticket, pin });
 
 /** 비밀번호를 잊었다. 언제 풀리는지 돌려준다 */
-export const askPinReset = async (ticket: string): Promise<{ resetAt: number } | { error: string }> => (await post('/api/auth/pin-reset', { ticket })).data;
+export const askPinReset = async (ticket: string): Promise<{ resetAt: number } | { error: string; code?: string }> => (await post('/api/auth/pin-reset', { ticket })).data;
 
 export const AGREE_ALL = { terms: true, privacy: true, location: true, age14: true };
 
 /** 가입을 마친다. 실패하면 error 에 이유가 있다 (code 가 underage 면 만 14세 미만) */
 export const signUp = (ticket: string, nickname: string, birthDate: string) =>
-  enter('/api/auth/signup', { ticket, nickname, birthDate, agree: AGREE_ALL }) as Promise<Entered & { code?: string }>;
+  enter('/api/auth/signup', { ticket, nickname, birthDate, agree: AGREE_ALL });
 
 /** 약관이 바뀌었거나 동의 기록이 없는 기존 회원의 동의 */
 export async function agreeConsent(birthDate: string | null): Promise<{ error: string; code?: string } | null> {
@@ -77,11 +77,7 @@ export async function logout() {
   // 로그인 쿠키는 서버만 지울 수 있다. 지우지 못했는데 나간 것처럼 보이면 안 된다
   const { ok } = await post('/api/auth/logout', {});
   if (!ok) return toast('서버에 연결하지 못해 로그아웃하지 못했어요. 잠시 뒤 다시 해 주세요', 'error');
-  await releaseDevice();
-  disconnectSocket();
-  stopGeo();
-  clearOutbox();
-  st.resetSession();
+  endSession();
 }
 
 export async function startChat(peer: PublicUser) {
@@ -159,10 +155,20 @@ export async function reportUser(user: PublicUser, reason: ReportReason, detail:
   try {
     await ask('report', { userId: user.id, reason, detail, roomId });
   } catch (e) {
-    fail(e);
-    return false;
+    // 이미 신고한 상대라도 차단은 할 수 있어야 한다
+    if ((e as { code?: string }).code !== 'already' || !alsoBlock) {
+      fail(e);
+      return false;
+    }
   }
-  if (alsoBlock) await ask('block', { userId: user.id }).catch(() => undefined);
+  if (alsoBlock) {
+    try {
+      await ask('block', { userId: user.id });
+    } catch {
+      toast('신고는 했지만 차단하지 못했어요. 프로필에서 다시 차단해 주세요', 'error');
+      return true;
+    }
+  }
   toast(alsoBlock ? '신고하고 차단했어요. 운영자가 확인할게요' : '신고했어요. 운영자가 확인할게요');
   return true;
 }
@@ -231,16 +237,17 @@ export async function updateProfile(patch: {
   }
 }
 
-export async function deleteAccount() {
+/** 계정을 지운다. 2단계 비밀번호를 물은 창에서 불렀으면 틀린 까닭을 돌려준다 */
+export async function deleteAccount(pin?: string): Promise<string | null> {
   try {
-    await ask('account:delete');
+    await ask('account:delete', { pin });
   } catch (e) {
-    fail(e);
-    return;
+    if (pin !== undefined) return (e as Error).message;
+    // 이 화면이 모르는 사이에 다른 기기에서 비밀번호를 정했다
+    if ((e as { code?: string }).code === 'pin_needed') st.openSheet('leave');
+    else fail(e);
+    return null;
   }
-  await releaseDevice();
-  disconnectSocket();
-  stopGeo();
-  clearOutbox();
-  st.resetSession();
+  endSession();
+  return null;
 }

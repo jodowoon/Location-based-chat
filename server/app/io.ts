@@ -7,7 +7,7 @@ import * as db from '../db';
 import type { MapView, PublicUser, Visibility } from '../../shared/types';
 import { clientIp, counter, hostOk, isLoopback, isPlainLan, originOk } from './guard';
 import { AuthError } from '../auth';
-import { AppError } from './validate';
+import { AppError, dropNul } from './validate';
 
 export interface SocketData {
   uid: string;
@@ -151,7 +151,7 @@ export function listen(socket: S, event: string, fn: (data: any) => unknown): vo
   socket.on(event, (data: unknown = {}) => {
     if (socket.data.gated || typeof data !== 'object' || data === null) return;
     try {
-      void Promise.resolve(fn(data)).catch(failed);
+      void Promise.resolve(fn(dropNul(data))).catch(failed);
     } catch (e) {
       failed(e);
     }
@@ -169,7 +169,7 @@ export function handle(socket: S, event: string, fn: (data: any) => unknown): vo
     enqueue(socket, async () => {
       try {
         if (socket.data.gated && !OPEN_EVENTS.has(event)) throw new AppError('약관에 먼저 동의해 주세요', 'consent');
-        const result = await fn(data ?? {});
+        const result = await fn(dropNul(data ?? {}));
         reply({ ok: true, ...((result as object) ?? {}) });
       } catch (e) {
         const known = e instanceof AppError || e instanceof AuthError;

@@ -80,6 +80,7 @@ try {
     await new Promise((r) => mine.once('init', r));
     await mine.emitWithAck('msg:send', { roomId: opened.room.id, body: '네, 잘 왔어요' });
     mine.close();
+    await new Promise((r) => setTimeout(r, 800)); // 화면을 보고 있던 연결이 사라진 것을 서버가 알 때까지
     const invited = await sock.emitWithAck('call:invite', { peerId: target.id, kind: 'audio' });
     const callNotes = await page.evaluate(async () => {
       const reg = await navigator.serviceWorker.ready;

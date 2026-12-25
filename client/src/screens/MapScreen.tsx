@@ -268,7 +268,14 @@ export default function MapScreen({ active }: { active: boolean }) {
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !myPos) return;
+    if (!map) return;
+    if (!myPos) {
+      // 위치 권한이 꺼졌다. 예전 자리를 지금 위치인 것처럼 남겨 두지 않는다
+      selfRef.current?.dot.remove();
+      selfRef.current?.halo.remove();
+      selfRef.current = null;
+      return;
+    }
     const at: L.LatLngTuple = [myPos.lat, myPos.lng];
     if (!selfRef.current) {
       const dot = L.marker(at, {

@@ -24,6 +24,22 @@ export function cleanText(v: unknown, max: number): string {
   return s;
 }
 
+/** 글 안의 NUL 문자를 없앤다. PostgreSQL 은 이것이 든 글을 받지 않아, 그대로 두면 엉뚱한 곳에서 오류가 난다 */
+export function dropNul<T>(v: T): T {
+  if (typeof v === 'string') return (v.includes('\0') ? v.replaceAll('\0', '') : v) as T;
+  const rest: unknown[] = [v];
+  while (rest.length) {
+    const o = rest.pop();
+    if (typeof o !== 'object' || o === null || Buffer.isBuffer(o)) continue;
+    for (const [k, x] of Object.entries(o)) {
+      if (typeof x === 'string') {
+        if (x.includes('\0')) (o as Record<string, unknown>)[k] = x.replaceAll('\0', '');
+      } else rest.push(x);
+    }
+  }
+  return v;
+}
+
 function polite(v: unknown, max: number, where: string): string {
   const s = cleanText(v, max);
   if (moderation.contains(s)) throw new AppError(`${where}에 쓸 수 없는 말이 들어 있어요`);
@@ -65,7 +81,7 @@ export function cleanNotify(v: unknown, cur: NotifyPrefs): NotifyPrefs {
   const d = (v ?? {}) as { preview?: unknown; quiet?: Partial<NotifyPrefs['quiet']> };
   const next: NotifyPrefs = { preview: typeof d.preview === 'boolean' ? d.preview : cur.preview, quiet: { ...cur.quiet } };
   if (d.quiet) {
-    const minute = (x: unknown, was: number) => (Number.isInteger(x) && (x as number) >= 0 && (x as number) < 1440 ? (x as number) : was);
+    const minute = (x: unknown, was: number) => (Number.isSafeInteger(x) && (x as number) >= 0 && (x as number) < 1440 ? (x as number) : was);
     next.quiet = {
       on: typeof d.quiet.on === 'boolean' ? d.quiet.on : cur.quiet.on,
       from: minute(d.quiet.from, cur.quiet.from),

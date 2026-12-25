@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 import App from './App';
 import './badge';
+import './back';
 import { reportError } from './errors';
 
 // 휴대폰 자판이 올라오면 보이는 높이가 줄어든다. 그 높이에 앱을 맞춰 입력창이 자판에 가리지 않게 한다.

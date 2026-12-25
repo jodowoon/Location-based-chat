@@ -14,7 +14,7 @@
     "load": "tsx server/tools/load.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run -s typecheck && npm test",
-    "e2e": "node e2e/run.mjs && node e2e/more.mjs",
+    "e2e": "node e2e/run.mjs && node e2e/more.mjs && node e2e/bugs.mjs",
     "e2e:push": "node e2e/push.mjs",
     "test:pg": "tsx server/tools/smoke.ts pg",
     "restore": "tsx server/tools/restore.ts",

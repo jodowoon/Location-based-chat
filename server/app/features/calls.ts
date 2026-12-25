@@ -74,7 +74,7 @@ export function bind(socket: S) {
         { ttl: Math.ceil(CALL_RING_MS / 1000) },
       );
     }
-    return { callId: id };
+    return { callId: id, iceServers: iceServersFor(uid) };
   });
 
   handle(socket, 'call:accept', async (d) => {

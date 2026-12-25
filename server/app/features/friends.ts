@@ -102,7 +102,7 @@ export function bind(socket: S) {
     const reason = typeof d.reason === 'string' && Object.hasOwn(REPORT_REASONS, d.reason) ? d.reason : null;
     if (!reason) throw new AppError('신고 사유를 골라 주세요');
     const detail = d.detail === undefined ? '' : cleanText(d.detail, 300);
-    if (await db.reports.hasOpen(uid, target.id)) throw new AppError('이미 신고한 상대예요. 운영자가 확인하고 있어요');
+    if (await db.reports.hasOpen(uid, target.id)) throw new AppError('이미 신고한 상대예요. 운영자가 확인하고 있어요', 'already');
     if ((await db.reports.countBy(uid, Date.now() - 86_400_000)) >= 10) throw new AppError('오늘은 더 신고할 수 없어요');
 
     // 대화는 24시간 뒤 사라지므로 지금의 대화를 신고에 붙여 둔다.

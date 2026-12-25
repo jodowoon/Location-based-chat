@@ -778,6 +778,10 @@ export const react = (messageId: number, userId: string, emoji: string): Promise
 export const markRead = (c: Conn, roomId: string, userId: string, at: number) =>
   c.run('UPDATE room_members SET read_at = $1 WHERE room_id = $2 AND user_id = $3 AND read_at < $1', at, roomId, userId);
 
+/** 그 시각의 글을 아직 읽지 않은 사람들 */
+export const unreadBy = async (roomId: string, at: number): Promise<Set<string>> =>
+  new Set((await db.all<{ user_id: string }>('SELECT user_id FROM room_members WHERE room_id = $1 AND read_at < $2', roomId, at)).map((r) => r.user_id));
+
 /** 다른 안 읽은 글이 없을 때만 읽은 것으로 적는다. 방금 끝낸 통화의 기록이 "안 읽은 대화"로 남지 않게 */
 export const readIfCaughtUp = (roomId: string, userId: string, exceptId: number, at: number) =>
   db.run(

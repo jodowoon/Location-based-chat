@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { BIO_MAX, NICKNAME_MAX, STATUS_MAX, TAGS_MAX, type NotifyPrefs } from '../../../shared/types';
 import { TagPicker } from '../components/Tags';
 import { VisibilityPicker } from '../components/Visibility';
-import { deleteAccount, logout, unblockUser, updateProfile } from '../actions';
+import { logout, unblockUser, updateProfile } from '../actions';
 import { disablePush, enablePush, isIos } from '../push';
 import Avatar from '../components/Avatar';
+import { askLeave } from '../components/LeaveSheet';
 import { IconCamera, IconChevron, IconShield } from '../icons';
 import { LEGAL_TITLES, type LegalDocId } from '../legalIndex';
 import { confirmDialog, openAdmin, openLegal, openSheet, setTheme, statusOf, toast, useStore, type Theme } from '../store';
@@ -271,7 +272,7 @@ export default function SettingsScreen() {
       <button className="card nav-row devices-entry" onClick={() => openSheet('pin')}>
         <span>
           <b>2단계 비밀번호</b>
-          <small>{me.hasPin ? '켜져 있어요. 새 기기에서 로그인할 때 한 번 더 물어요' : '문자 인증이 뚫려도 계정을 지킬 수 있게 숫자 6자리를 정해 주세요'}</small>
+          <small>{me.pinResetAt ? '누군가 초기화를 부탁했어요. 눌러서 확인해 주세요' : me.hasPin ? '켜져 있어요. 새 기기에서 로그인할 때 한 번 더 물어요' : '문자 인증이 뚫려도 계정을 지킬 수 있게 숫자 6자리를 정해 주세요'}</small>
         </span>
         <IconChevron size={20} />
       </button>
@@ -304,18 +305,7 @@ export default function SettingsScreen() {
         </button>
       </section>
 
-      <button
-        className="link danger center"
-        onClick={() =>
-          confirmDialog({
-            title: '계정을 삭제할까요?',
-            body: '프로필, 친구, 대화가 모두 지워지고 되돌릴 수 없어요.',
-            confirmLabel: '계정 삭제',
-            danger: true,
-            onConfirm: deleteAccount,
-          })
-        }
-      >
+      <button className="link danger center" onClick={askLeave}>
         계정 삭제
       </button>
     </div>

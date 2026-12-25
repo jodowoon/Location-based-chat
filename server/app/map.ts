@@ -203,9 +203,9 @@ export function bind(socket: S) {
     else socket.data.queue = socket.data.queue.then(() => onLocation(d));
   });
 
-  // 위치 권한을 껐다. 마지막 자리에 남겨 두지 않고 곧바로 내린다
+  // 위치 권한을 껐다. 마지막 자리에 남겨 두지 않고 곧바로 내린다. 위치를 알려 온 적이 있는 기기만 보낸다 —
+  // 이 연결로 보낸 적이 있는지는 따지지 않는다. 끊겼다 다시 이어진 직후라면 앞의 연결로 보낸 자리가 남아 있다
   listen(socket, 'loc:stop', () => {
-    if (!socket.data.locOn) return; // 위치를 알려 준 적이 없는 기기가 다른 기기의 위치까지 내리지 않게
     endLocLog(socket);
     if ([...localSockets(uid)].some((s) => s.data.locOn)) return;
     presence.remove(uid);

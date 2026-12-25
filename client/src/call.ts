@@ -1,6 +1,7 @@
 // 음성·영상 통화. 연결 정보(SDP·ICE)는 상대가 수락한 뒤에만 오간다 — 서버도 그 전에는 중계하지 않는다.
 import type { Socket } from 'socket.io-client';
-import type { CallKind, PublicUser } from '../../shared/types';
+import type { CallKind, IceServer, PublicUser } from '../../shared/types';
+import { closeRinging } from './push';
 import { canCallOf, toast, useStore, type CallState } from './store';
 import { ask, send } from './socket';
 
@@ -9,10 +10,17 @@ let localStream: MediaStream | null = null;
 let remoteStream: MediaStream | null = null;
 let pendingIce: RTCIceCandidateInit[] = [];
 let isCaller = false;
+/** 몇 번째 통화 시도인가. 마이크를 여는 사이에 끊거나 다른 통화로 바뀌었는지 가린다 */
+let attempt = 0;
+/** 내가 거는 사이에 그 상대에게서 먼저 온 전화 */
+let crossed: string | null = null;
 /** 끊긴 채로 이만큼 지나면 통화를 끝낸다 (서버가 기다려 주는 시간보다 조금 길게) */
 const GIVE_UP_MS = 32_000;
 /** 다시 잇기를 되풀이하는 간격 */
 const RETRY_MS = 4000;
+/** 수락한 뒤 이만큼 지나도 이어지지 않으면 그만둔다 */
+const CONNECT_MS = 30_000;
+let connectTimer = 0;
 let giveUpTimer = 0;
 let retryTimer = 0;
 
@@ -39,10 +47,33 @@ async function openMedia(kind: CallKind): Promise<MediaStream> {
   }
 }
 
-function createPeer(callId: string) {
+// 중계 서버가 있으면 늘 그리로 잇는다. 곧바로 이으면 통화 상대가 내 인터넷 주소를 알 수 있다
+const peerConfig = (): RTCConfiguration => {
   const { iceServers, relayOnly } = useStore.getState();
-  // 중계 서버가 있으면 늘 그리로 잇는다. 곧바로 이으면 통화 상대가 내 인터넷 주소를 알 수 있다
-  pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[], ...(relayOnly ? { iceTransportPolicy: 'relay' } : {}) });
+  return { iceServers: iceServers as RTCIceServer[], ...(relayOnly ? { iceTransportPolicy: 'relay' } : {}) };
+};
+
+/** 중계 서버의 암호는 몇 시간이면 만료되므로 통화할 때마다 새로 받은 것을 쓴다 */
+function takeServers(iceServers: IceServer[] | undefined) {
+  if (!iceServers) return;
+  useStore.setState({ iceServers });
+  pc?.setConfiguration(peerConfig());
+}
+
+const closeStream = (s: MediaStream | null) => s?.getTracks().forEach((t) => t.stop());
+
+function startConnecting() {
+  setCall({ phase: 'connecting', answering: false });
+  clearTimeout(connectTimer);
+  connectTimer = window.setTimeout(() => {
+    if (useStore.getState().call?.phase !== 'connecting') return;
+    toast('통화를 연결하지 못했어요', 'error');
+    hangup();
+  }, CONNECT_MS);
+}
+
+function createPeer(callId: string) {
+  pc = new RTCPeerConnection(peerConfig());
   remoteStream = new MediaStream();
   pendingIce = [];
   for (const track of localStream?.getTracks() ?? []) pc.addTrack(track, localStream!);
@@ -119,11 +150,13 @@ export async function onOnline(ringing: { callId: string; from: PublicUser; kind
   if (!call) {
     // 푸시 알림을 눌러 들어온 경우 바로 받을 수 있게
     if (ringing) showIncoming(ringing.callId, ringing.from, ringing.kind);
+    else void closeRinging();
     return;
   }
   if (!call.callId || !live()) return;
   try {
-    const { peerGone } = await ask<{ peerGone: boolean }>('call:resume', { callId: call.callId });
+    const { peerGone, iceServers } = await ask<{ peerGone: boolean; iceServers: IceServer[] }>('call:resume', { callId: call.callId });
+    takeServers(iceServers);
     if (peerGone) {
       setCall({ link: 'peer' });
       return;
@@ -188,13 +221,16 @@ export async function flipCamera() {
 }
 
 function cleanup() {
+  attempt++;
+  crossed = null;
   stopRing();
+  clearTimeout(connectTimer);
   clearTimeout(giveUpTimer);
   clearInterval(retryTimer);
   giveUpTimer = retryTimer = 0;
   pc?.close();
   pc = null;
-  for (const t of localStream?.getTracks() ?? []) t.stop();
+  closeStream(localStream);
   localStream = null;
   remoteStream = null;
   pendingIce = [];
@@ -207,22 +243,26 @@ export async function startCall(peer: PublicUser, kind: CallKind) {
     toast('서로 대화를 나눈 뒤에 통화할 수 있어요');
     return;
   }
+  const mine = ++attempt;
   isCaller = true;
+  crossed = null;
   useStore.setState({
     profile: null,
     call: newCall(peer, kind, 'outgoing'),
   });
   try {
-    localStream = await openMedia(kind);
+    const stream = await openMedia(kind);
+    if (mine !== attempt) return closeStream(stream); // 준비되는 사이에 끊었다
+    localStream = stream;
     bump();
-    if (!useStore.getState().call) return cleanup(); // 준비되는 사이에 끊었다
-    const { callId } = await ask<{ callId: string }>('call:invite', { peerId: peer.id, kind });
-    if (!useStore.getState().call) {
-      send('call:end', { callId });
-      return cleanup();
-    }
+    if (crossed) return await answer(crossed);
+    const { callId, iceServers } = await ask<{ callId: string; iceServers: IceServer[] }>('call:invite', { peerId: peer.id, kind });
+    if (mine !== attempt) return send('call:end', { callId });
+    takeServers(iceServers);
     setCall({ callId });
   } catch (e) {
+    if (mine !== attempt) return;
+    if (crossed) return answer(crossed);
     toast((e as Error).message, 'error');
     cleanup();
   }
@@ -230,27 +270,46 @@ export async function startCall(peer: PublicUser, kind: CallKind) {
 
 export async function acceptCall() {
   const call = useStore.getState().call;
-  if (!call?.callId || call.phase !== 'incoming') return;
+  if (!call?.callId || call.phase !== 'incoming' || call.answering) return;
   stopRing();
+  setCall({ answering: true });
+  await answer(call.callId);
+}
+
+/** 걸려 온 전화를 받는다. 서로 동시에 걸었을 때도 이리로 온다 */
+async function answer(callId: string) {
+  const mine = attempt;
+  isCaller = false;
+  crossed = null;
+  setCall({ callId, phase: 'incoming', answering: true });
   try {
-    localStream = await openMedia(call.kind);
-    if (useStore.getState().call?.callId !== call.callId) return cleanup();
-    createPeer(call.callId);
+    if (!localStream) {
+      const stream = await openMedia(useStore.getState().call!.kind);
+      if (mine !== attempt) return closeStream(stream);
+      localStream = stream;
+    }
+    createPeer(callId);
     // 받을 준비를 끝낸 뒤에 수락을 알린다 — 상대의 연결 제안을 놓치지 않게
-    await ask('call:accept', { callId: call.callId });
-    setCall({ phase: 'connecting' });
+    const { iceServers } = await ask<{ iceServers: IceServer[] }>('call:accept', { callId });
+    if (mine !== attempt) return;
+    takeServers(iceServers);
+    startConnecting();
     bump();
   } catch (e) {
+    if (mine !== attempt) return;
     toast((e as Error).message, 'error');
-    send('call:reject', { callId: call.callId });
-    cleanup();
+    hangup();
   }
 }
 
 export function hangup() {
   const call = useStore.getState().call;
   if (!call) return;
-  if (call.callId) send(call.phase === 'incoming' ? 'call:reject' : 'call:end', { callId: call.callId });
+  if (call.callId) {
+    if (call.phase === 'incoming') send('call:reject', { callId: call.callId });
+    // 수락을 알리는 중이었다면 이미 이어졌을 수도 있다. 그대로 두면 상대만 통화 중으로 남는다
+    if (call.phase !== 'incoming' || call.answering) send('call:end', { callId: call.callId });
+  }
   cleanup();
 }
 
@@ -288,7 +347,14 @@ export function bindCallEvents(s: Socket) {
   s.on('call:incoming', ({ callId, from, kind }: { callId: string; from: PublicUser; kind: CallKind }) => {
     const cur = useStore.getState().call;
     if (cur?.callId === callId) return;
-    if (cur) {
+    // 서로 동시에 걸었다. 거절하면 둘 다 "받지 않았다"고 나오므로, 같은 종류면 바로 이어 주고 다르면 받을지 묻는다
+    if (cur?.phase === 'outgoing' && !cur.callId && cur.peer.id === from.id) {
+      if (cur.kind === kind) {
+        crossed = callId;
+        return;
+      }
+      cleanup();
+    } else if (cur) {
       send('call:reject', { callId });
       return;
     }
@@ -297,8 +363,8 @@ export function bindCallEvents(s: Socket) {
 
   s.on('call:accepted', async ({ callId }: { callId: string }) => {
     const call = useStore.getState().call;
-    if (!call || call.callId !== callId) return;
-    setCall({ phase: 'connecting' });
+    if (!call || call.callId !== callId || call.phase !== 'outgoing') return;
+    startConnecting();
     try {
       createPeer(callId);
       const offer = await pc!.createOffer();
@@ -345,6 +411,8 @@ export function bindCallEvents(s: Socket) {
   });
 
   s.on('call:closed', ({ callId, reason }: { callId: string; reason: string }) => {
+    if (crossed === callId) crossed = null;
+    void closeRinging();
     const call = useStore.getState().call;
     if (!call || call.callId !== callId) return;
     const text = CLOSED_TEXT[reason]?.[isCaller ? 0 : 1];
@@ -358,11 +426,38 @@ export function bindCallEvents(s: Socket) {
 let ringCtx: AudioContext | null = null;
 let ringTimer: number | null = null;
 
+/**
+ * 브라우저는 사람이 한 번이라도 화면을 누른 뒤에만 소리를 내 준다. 벨이 울릴 때 만들면 이미 늦어 소리가 나지 않으므로,
+ * 처음 누를 때 미리 만들어 재워 두었다가 벨이 울리면 깨운다.
+ */
+function warmUp() {
+  try {
+    ringCtx ??= new AudioContext();
+    const ctx = ringCtx;
+    void ctx.resume().then(() => {
+      if (ringTimer === null) void ctx.suspend();
+      window.removeEventListener('pointerup', warmUp);
+      window.removeEventListener('keydown', warmUp);
+    }, () => undefined);
+  } catch {
+    /* 소리를 낼 수 없는 기기 */
+  }
+}
+window.addEventListener('pointerup', warmUp);
+window.addEventListener('keydown', warmUp);
+
 function startRing() {
   stopRing();
-  const beep = () => {
+  const beep = (woken = false) => {
+    if (!woken) navigator.vibrate?.([180, 80, 180]);
     try {
       ringCtx ??= new AudioContext();
+      if (ringCtx.state !== 'running') {
+        // 깨어난 다음에 울린다. 자는 동안 넣어 둔 소리는 깨어날 때 한꺼번에 나온다
+        void ringCtx.resume().catch(() => undefined);
+        if (!woken) window.setTimeout(() => ringTimer !== null && beep(true), 60);
+        return;
+      }
       const t = ringCtx.currentTime;
       for (const [i, freq] of [660, 880].entries()) {
         const osc = ringCtx.createOscillator();
@@ -378,14 +473,14 @@ function startRing() {
     } catch {
       /* 소리를 낼 수 없는 상태면 진동만 */
     }
-    navigator.vibrate?.([180, 80, 180]);
   };
+  ringTimer = window.setInterval(() => beep(), 1600);
   beep();
-  ringTimer = window.setInterval(beep, 1600);
 }
 
 function stopRing() {
   if (ringTimer !== null) clearInterval(ringTimer);
   ringTimer = null;
+  void ringCtx?.suspend().catch(() => undefined);
   navigator.vibrate?.(0);
 }

@@ -19,9 +19,9 @@ npm start         # http://localhost:3000  +  휴대폰용 https://<내 IP>:3443
   `npm run bots -- near 12` 로 띄우면 진짜 사람이 접속한 곳 주변으로 모입니다(휴대폰으로 써 볼 때).
 - 개발 중: `npm run dev` (서버 3000 + 화면 5174, 고치면 바로 반영)
 - 검사
-  - `npm test` — 임시 서버를 띄워 서버 규칙 284가지를 확인합니다(뚫으려는 사람 흉내 65가지 포함). `npm test -- security` 처럼 하나만 돌릴 수도 있습니다.
-  - `npm run test:pg` — 같은 검사를 PostgreSQL 과 서버 2대 구성으로 돌립니다(284가지). PostgreSQL 은 시험용 내장판(PGlite), Redis 와 S3 는 흉내 낸 것을 씁니다.
-  - `npm run e2e` — 화면 없는 Chrome 두세 개로 가입부터 통화까지 직접 눌러 봅니다(99가지). 결과 화면은 `e2e/shots/` 에 남습니다.
+  - `npm test` — 임시 서버를 띄워 서버 규칙 334가지를 확인합니다(뚫으려는 사람 흉내, 한 번 났던 문제, 모든 요청에 엉뚱한 값 넣어 보기 포함). `npm test -- security` 처럼 하나만 돌릴 수도 있습니다(core, security, extra, bugs, fuzz).
+  - `npm run test:pg` — 같은 검사를 PostgreSQL 과 서버 2대 구성으로 돌립니다. PostgreSQL 은 시험용 내장판(PGlite), Redis 와 S3 는 흉내 낸 것을 씁니다.
+  - `npm run e2e` — 화면 없는 Chrome 두세 개로 가입부터 통화까지 직접 눌러 봅니다(131가지). 결과 화면은 `e2e/shots/` 에 남습니다.
   - `npm run e2e:push` — 와이파이 주소의 https 로 열어, 구글 푸시 서비스를 실제로 거쳐 알림이 뜨는지 봅니다.
   - `git config core.hooksPath .githooks` 를 한 번 해 두면 커밋하기 전에 형식 검사와 서버 검사가 저절로 돕니다. GitHub 에 올리면 `.github/workflows/check.yml` 이 같은 검사를 돌립니다(아직 올려 돌려 보지는 않았습니다).
 - 부하 시험: `npm run load -- <인원> <초>` — 아래 '많은 사람이 동시에 접속할 때' 참고.
@@ -96,10 +96,16 @@ npm start         # http://localhost:3000  +  휴대폰용 https://<내 IP>:3443
 | 화면에 나쁜 코드가 끼어들어 로그인을 훔침 | 로그인 열쇠를 화면 코드가 읽을 수 없는 쿠키에 둠. 다른 곳의 코드를 불러오거나 다른 곳으로 자료를 보낼 수 없게 막음(CSP) | `app/guard.ts`, `app/http.ts` |
 | 다른 사이트가 방문자의 로그인을 업고 요청을 보냄 | 출처(Origin)와 이름(Host)이 이 서비스가 아니면 거절. 쿠키는 SameSite=Strict | `app/guard.ts` |
 | 문자를 가로채 남의 계정으로 들어감 | 2단계 비밀번호(5번 틀리면 한 시간 잠김, 잊으면 7일 뒤 초기화), 새 기기 로그인 알림, 기기 내보내기. 새로 들어온 기기는 하루 동안 먼저 쓰던 기기를 내보낼 수 없고, 먼저 쓰던 기기는 남이 정한 비밀번호를 7일 안에 물릴 수 있음 | `server/auth.ts`, `app/security.ts` |
-| 인증번호를 마구 맞춰 봄 | 번호별·주소별 횟수 제한 | `server/auth.ts` |
+| 인증번호를 마구 맞춰 봄 | 번호별·주소별 횟수 제한. 인증번호는 부탁한 화면에서만 통해, 남이 일부러 틀려도 내 인증번호가 막히지 않음 | `server/auth.ts` |
 | 운영자 계정이 뚫림 | 2단계 비밀번호가 없으면 열리지 않고(처음 정할 때 서버에서만 볼 수 있는 번호가 필요) 12시간마다 다시 확인. 열람·처리 기록이 남고 화면에서는 지울 수 없음 | `features/admin.ts` |
 | 남의 대화·사진을 번호나 주소만 바꿔 열어 봄 | 요청마다 그 대화방의 사람인지, 들어온 뒤의 글인지, 차단한 사이의 글이 아닌지 확인 | `app/http.ts`, `requireRoom`, `db.getMessageFor` |
 | 지도를 기계로 훑어 사람들의 위치를 모음 | 사람이 보이게 들여다본 새 지역을 약 10km 칸으로 세어 10분에 120칸, 하루 600칸으로 제한. 위치를 감춘 사람의 접속 여부는 낯선 사람에게 알리지 않음 | `app/map.ts`, `db.mayKnowOnline` |
+| 축소한 지도의 사람 수로 한 사람의 정확한 자리를 알아냄 | 묶음은 고정된 격자로만 세고, 자리도 격자의 1/4칸 단위로만 알림 | `app/map.ts` |
+| 주운 휴대폰이나 가로챈 문자로 남의 계정을 지움 | 새로 들어온 기기는 하루 동안 탈퇴할 수 없고, 2단계 비밀번호를 정했으면 맞혀야 함 | `features/profile.ts` |
+| 정지되면 탈퇴하고 다시 가입함 | 정지한 번호의 해시를 정지 기간 동안 보관해 재가입을 막음. 이미 다시 가입했으면 새 계정도 정지 | `db.phoneBans`, `features/admin.ts` |
+| 운영자인 척하는 이름, 보이지 않는 글자를 섞은 이름과 욕설 | 운영자·보안 알림 같은 이름은 거절. 보이지 않는 글자는 지운 뒤 확인 | `app/validate.ts`, `moderation.ts` |
+| 엉뚱한 값을 보내 서버를 멈춤 | 모든 요청의 오류를 한곳에서 막아 다른 사람의 연결까지 끊기지 않음. 오류 답에 서버의 폴더나 호출 내역을 넣지 않음 | `app/io.ts`, `app/http.ts` |
+| 전화를 걸고 끊기를 되풀이해 괴롭힘 | 한 사람에게 1분에 6번, 모두 합쳐 10분에 30번까지 | `features/calls.ts` |
 | 사진에 찍은 곳이 붙어 나감 | 앱이 다시 그려 보내고, 서버가 딸린 정보를 한 번 더 지움 | `app/strip.ts` |
 | 알림 구독 주소로 서버의 안쪽 망을 두드림 | 실제 푸시 서비스의 주소만 받음 | `server/push.ts` |
 | 같은 와이파이에서 엿봄 | 암호화되지 않은 주소로는 설치 안내만 보임 | `app/guard.ts` |
@@ -110,7 +116,9 @@ npm start         # http://localhost:3000  +  휴대폰용 https://<내 IP>:3443
 - 열쇠(`secret.key`)가 기본으로 `data/` 안에 있습니다. `KEY_DIR` 로 다른 곳에 두면 `data/` 만 새어 나갔을 때 안전합니다(Docker 구성은 이미 나눠 둠). 노트북에서 돌린다면 디스크 암호화(FileVault)를 켜세요.
 - 문자 시험 모드에서는 같은 와이파이의 누구나 남의 번호로 들어올 수 있습니다. 2단계 비밀번호를 정하면 막힙니다.
 - 통화 중계 서버(TURN)가 없으면 통화 상대가 내 인터넷 주소(IP)를 알 수 있습니다. 있으면 늘 그것을 거칩니다.
-- 계정을 빼앗겼다는 사람이 있으면 본인인지 확인한 뒤 서버에서 `npm run admin -- unlock <휴대폰 번호>` — 2단계 비밀번호를 없애고 모든 기기를 로그아웃시킵니다.
+- 계정을 빼앗겼다는 사람이 있으면 본인인지 확인한 뒤 서버에서 `npm run admin -- unlock <휴대폰 번호>` — 2단계 비밀번호를 없애고 모든 기기를 로그아웃시킵니다. 정지한 번호를 풀 때는 `npm run admin -- unban <휴대폰 번호>`.
+- 신고하기 전에 상대가 대화를 지우거나 방을 나가면 증거가 남지 않습니다(지운 대화는 곧바로 없애는 규칙이라서). 불쾌한 일이 있으면 바로 신고해야 합니다.
+- 통신사가 번호를 다른 사람에게 다시 주면, 새 주인이 그 번호로 인증했을 때 예전 계정으로 들어갈 수 있습니다. 2단계 비밀번호를 정해 두면 막힙니다.
 - 닉네임, 소개, 번호 끝 4자리, 누가 누구와 친구인지, 언제 대화했는지는 잠그지 않습니다.
 - DB 구조를 바꾸기 직전에 남기는 복사본(`app.before-v*.db`)에는 그때의 대화가 있어 24시간 뒤 지웁니다.
 - 외부 전문가의 모의 해킹은 받지 않았습니다. 실제로 서비스하기 전에 받는 것을 권합니다.
@@ -155,7 +163,7 @@ server/   Node + Express + Socket.IO + SQLite(better-sqlite3)
   db.ts         저장소                        backup.ts      백업
   presence.ts   접속자 위치 — 메모리에만 두고 격자 색인으로 "화면 안의 사람"만 찾음
   geocode.ts    지역 검색 (OpenStreetMap Nominatim 대리 호출 + 캐시)
-  tools/        smoke(검사) · load(부하 시험) · bots(가짜 사용자) · backup · restore(백업 풀기) · migrate(DB 구조) · admin(운영자 설정 번호, 계정 풀기) · move(SQLite → PostgreSQL)
+  tools/        smoke(검사) · load(부하 시험) · bots(가짜 사용자) · backup · restore(백업 풀기) · migrate(DB 구조) · admin(운영자 설정 번호, 계정·번호 풀기) · move(SQLite → PostgreSQL)
 client/   React + Vite + Leaflet + WebRTC      legal.ts  약관 초안
 e2e/      화면 검사
 shared/   서버와 화면이 함께 쓰는 타입과 상수
@@ -205,7 +213,7 @@ data/     DB, 사진, 열쇠, 백업 (git 제외)
 | --- | --- |
 | `DATABASE_URL` | SQLite 대신 PostgreSQL 을 함께 씁니다 |
 | `REDIS_URL` | 서버끼리 대화·위치·접속 상태를 실시간으로 주고받습니다 |
-| `UPLOAD_S3_*` | 사진·음성을 모든 서버가 보는 저장소에 둡니다 |
+| `UPLOAD_S3_*` | 사진·음성을 모든 서버가 보는 저장소에 둡니다. 저장소에 `chat/` 아래를 2일 뒤 지우는 수명 규칙을 함께 걸어 두세요(지우다 실패해 남은 파일이 있어도 사라지게) |
 | `SECRET_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` | 서버마다 열쇠가 달라지지 않게 합니다 |
 
 - 지금 자료 옮기기: 서버를 멈추고 `DATABASE_URL=... npm run move`. 기존 `data/secret.key` 의 값을 `SECRET_KEY` 로, `data/vapid.json` 의 값을 `VAPID_*` 로 그대로 줘야 회원과 알림이 이어집니다.

@@ -22,6 +22,8 @@ export interface CallState {
   link: 'ok' | 'me' | 'peer';
   /** 영상·소리 줄기가 바뀔 때마다 올라간다 */
   streamVer: number;
+  /** 수락을 눌러 마이크를 여는 중이다 */
+  answering?: boolean;
 }
 
 export interface Toast {
@@ -33,6 +35,8 @@ export interface Toast {
   roomId?: string;
   /** 누를 때까지 떠 있다 */
   stay?: boolean;
+  /** 계정 보안에 관한 소식: 로그인한 기기를 볼 수 있는 단추를 단다 */
+  security?: boolean;
 }
 
 export interface Dialog {
@@ -59,7 +63,7 @@ export interface Typing {
 }
 
 /** 아래에서 올라오는 창 가운데 지금 열린 것 */
-export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | 'pin' | null;
+export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | 'pin' | 'leave' | null;
 
 export type Theme = 'system' | 'light' | 'dark';
 
@@ -75,6 +79,8 @@ interface State {
   me: Me | null;
   ready: boolean;
   connected: boolean;
+  /** 처음 화면을 열지 못하고 있는 까닭 */
+  stuck: 'too_many' | 'offline' | null;
   ttlMs: number;
   timeOffset: number;
   iceServers: IceServer[];
@@ -115,6 +121,8 @@ interface State {
   tagFilter: string[];
   /** 크게 보고 있는 사진 */
   photo: string | null;
+  /** 받지 못한 사진·음성을 다시 받아 보라고 누른 횟수 */
+  mediaTry: number;
   adminOpen: boolean;
 
   myPos: Position | null;
@@ -155,6 +163,7 @@ export const useStore = create<State>()(() => ({
   me: null,
   ready: false,
   connected: false,
+  stuck: null,
   ttlMs: 24 * 60 * 60 * 1000,
   timeOffset: 0,
   iceServers: [],
@@ -186,6 +195,7 @@ export const useStore = create<State>()(() => ({
   sheet: null,
   tagFilter: [],
   photo: null,
+  mediaTry: 0,
   adminOpen: false,
   myPos: null,
   geoError: null,
@@ -211,6 +221,7 @@ export function resetSession() {
     me: null,
     ready: false,
     connected: false,
+    stuck: null,
     rooms: {},
     messages: {},
     more: {},
@@ -232,6 +243,9 @@ export function resetSession() {
     tagFilter: [],
     photo: null,
     adminOpen: false,
+    toasts: [],
+    myPos: null,
+    geoError: null,
   });
 }
 
@@ -240,8 +254,10 @@ export function resetSession() {
 let toastSeq = 0;
 
 export function toast(text: string, kind: Toast['kind'] = 'info', extra: Partial<Toast> = {}) {
+  // 꼭 읽어야 하는 것은 새 알림에 밀려나지 않고, 다시 접속해도 두 번 뜨지 않는다
+  if (extra.stay && get().toasts.some((t) => t.stay && t.text === text)) return;
   const id = ++toastSeq;
-  set((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, kind, ...extra }] }));
+  set((s) => ({ toasts: [...s.toasts.filter((t) => t.stay), ...s.toasts.filter((t) => !t.stay).slice(-2), { id, text, kind, ...extra }] }));
   if (!extra.stay) setTimeout(() => dismissToast(id), kind === 'message' ? 4500 : 3200);
 }
 
@@ -281,6 +297,7 @@ export function applyInit(p: InitPayload) {
     me: p.me,
     ready: true,
     connected: true,
+    stuck: null,
     ttlMs: p.ttlMs,
     timeOffset: p.serverTime - Date.now(),
     iceServers: p.iceServers,
@@ -377,7 +394,7 @@ export function patchMessage(roomId: string, id: number, patch: Partial<Message>
 }
 
 /** 보낸 사람이 지웠다. 그 메시지에 달린 답장 속의 글도 함께 가린다 */
-export function eraseMessage(roomId: string, id: number, unread?: number) {
+export function eraseMessage(roomId: string, id: number, unread?: number, unseen = false) {
   const cur = get().messages[roomId];
   forgetMedia(cur?.filter((m) => m.id === id));
   set((s) => {
@@ -400,7 +417,7 @@ export function eraseMessage(roomId: string, id: number, unread?: number) {
               ...s.rooms,
               [roomId]: {
                 ...room,
-                unread: unread ?? room.unread,
+                unread: unread ?? Math.max(0, room.unread - (unseen ? 1 : 0)),
                 lastMessage: room.lastMessage?.id === id ? { ...room.lastMessage, ...erased } : room.lastMessage,
               },
             },

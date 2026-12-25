@@ -112,7 +112,7 @@ export function bind(socket: S) {
   }));
 
   admin('admin:photo', async (d) => {
-    const p = Number.isInteger(d.id) ? await db.photos.get(d.id) : undefined;
+    const p = Number.isSafeInteger(d.id) ? await db.photos.get(d.id) : undefined;
     if (!p || p.status !== 'pending') throw new AppError('이미 처리된 사진이에요');
     await db.photos.set(p.id, d.ok ? 'ok' : 'removed');
     if (!d.ok) await log('사진 내림', (await db.getPublicUser(p.user_id))?.nickname);
@@ -161,7 +161,7 @@ export function bind(socket: S) {
 
   admin('admin:errors', async () => ({ errors: await db.clientErrors.list() }));
   admin('admin:error-clear', async (d) => {
-    if (Number.isInteger(d.id)) await db.clientErrors.remove(d.id);
+    if (Number.isSafeInteger(d.id)) await db.clientErrors.remove(d.id);
     return { errors: await db.clientErrors.list() };
   });
 }

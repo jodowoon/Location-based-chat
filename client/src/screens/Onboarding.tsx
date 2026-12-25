@@ -51,11 +51,20 @@ export default function Onboarding() {
   const left = sent ? Math.max(0, Math.ceil(sent.expiresInSec - elapsed)) : 0;
   const resendIn = sent ? Math.max(0, Math.ceil(sent.resendInSec - elapsed)) : 0;
 
+  /** 인증한 지 오래돼 이어 갈 수 없으면 처음부터 다시 하게 한다. 까닭은 첫 화면에 남는다 */
+  const failed = (res: { error: string; code?: string }) => {
+    setError(res.error);
+    if (res.code !== 'stale') return;
+    setTicket('');
+    setSent(null);
+    setStep('phone');
+  };
+
   const sendCode = async () => {
     if (busy || !validPhone(phone)) return;
     setBusy(true);
     setError(null);
-    const res = await requestCode(phone);
+    const res = await requestCode(phone, sent?.requestId);
     setBusy(false);
     if ('error' in res) return setError(res.error);
     setSent({ ...res, at: Date.now() });
@@ -65,10 +74,10 @@ export default function Onboarding() {
   };
 
   const checkCode = async (value: string) => {
-    if (busy || value.length !== 6) return;
+    if (busy || value.length !== 6 || !sent) return;
     setBusy(true);
     setError(null);
-    const res = await verifyCode(phone, value);
+    const res = await verifyCode(phone, value, sent.requestId);
     setBusy(false);
     if ('error' in res) {
       setCode('');
@@ -93,7 +102,7 @@ export default function Onboarding() {
     setBusy(false);
     if ('error' in res) {
       setPin('');
-      return setError(res.error);
+      return failed(res);
     }
     toast('다시 오셨네요. 반가워요');
   };
@@ -105,7 +114,7 @@ export default function Onboarding() {
       confirmLabel: '초기화 신청',
       onConfirm: async () => {
         const res = await askPinReset(ticket);
-        if ('error' in res) setError(res.error);
+        if ('error' in res) failed(res);
         else setResetAt(res.resetAt);
       },
     });
@@ -116,7 +125,7 @@ export default function Onboarding() {
     setBusy(true);
     const res = await signUp(ticket, name, consent.birthDate ?? '');
     if ('error' in res) {
-      setError(res.error);
+      failed(res);
       setBusy(false);
       // 가입할 수 없는 번호로 확인됐다 → 처음으로
       if (res.code === 'underage') setStep('phone');

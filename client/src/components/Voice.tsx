@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { VOICE_MAX_SEC } from '../../../shared/types';
 import { IconPause, IconPlay, IconSend, IconTrash } from '../icons';
-import { useMedia } from '../media';
+import { retryMedia, useMedia } from '../media';
 import { toast, useStore } from '../store';
 import { fmtDuration } from '../util';
 import { play, record, stopPlaying, type Recording } from '../voice';
@@ -34,16 +34,17 @@ export function VoiceBubble({ url, sec, mine }: { url: string; sec: number; mine
     play(el).catch(() => toast('이 기기에서는 이 음성을 들을 수 없어요', 'error'));
   };
 
-  const broken = src === 'error';
+  const broken = src === 'error' || src === 'gone';
+  const again = src === 'error';
   return (
     <div className={`bubble voice${broken ? ' broken' : ''}`}>
-      <button aria-label={on ? '멈추기' : sec ? `음성 메시지 듣기, ${sec}초` : '음성 메시지 듣기'} disabled={!src || broken} onClick={toggle}>
+      <button aria-label={again ? '음성 다시 받기' : on ? '멈추기' : sec ? `음성 메시지 듣기, ${sec}초` : '음성 메시지 듣기'} disabled={!src || src === 'gone'} onClick={again ? retryMedia : toggle}>
         {on ? <IconPause size={20} solid /> : <IconPlay size={20} solid />}
       </button>
       <span className="voice-line" style={{ width: 56 + Math.min(sec, 60) * 1.4 }}>
         <i style={{ transform: `scaleX(${sec ? Math.min(1, at / sec) : 0})` }} />
       </span>
-      <time>{broken ? '사라졌어요' : fmtDuration(!sec ? at : on || at ? Math.min(at, sec) : sec)}</time>
+      <time>{again ? '다시 받기' : broken ? '사라졌어요' : fmtDuration(!sec ? at : on || at ? Math.min(at, sec) : sec)}</time>
       {src && !broken && (
         <audio
           ref={audio}
@@ -109,6 +110,7 @@ export function Recorder({ onDone, onSend }: { onDone: () => void; onSend: (data
   const send = async () => {
     const r = rec.current;
     if (!r) return;
+    rec.current = null; // 두 번 눌러도 한 번만 보낸다
     try {
       const out = await r.finish();
       if (out) onSend(out.data, out.sec);

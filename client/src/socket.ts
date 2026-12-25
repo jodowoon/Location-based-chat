@@ -2,11 +2,11 @@ import { io, type Socket } from 'socket.io-client';
 import type { InitPayload, Message, PublicUser, Room, RoomPatch, Suspended } from '../../shared/types';
 import * as st from './store';
 import { useStore } from './store';
-import { bindCallEvents, onOffline, onOnline } from './call';
+import { bindCallEvents, hangup, onOffline, onOnline } from './call';
 import { nameOf, previewOf } from './util';
-import { resendLocation } from './geo';
-import { restoreOutbox, resumeOutbox } from './outbox';
-import { openPending, releaseDevice, reportVisibility, syncPush } from './push';
+import { resendLocation, stopGeo } from './geo';
+import { clearOutbox, restoreOutbox, resumeOutbox } from './outbox';
+import { closeAlerts, openPending, releaseDevice, reportVisibility, syncPush } from './push';
 
 let socket: Socket | null = null;
 
@@ -20,21 +20,23 @@ export function connectSocket() {
 
   s.on('connect_error', (err: Error & { data?: { suspended?: Suspended } }) => {
     // 서버가 이 열쇠를 모른다 → 처음 화면으로
-    if (err.message === 'unauthorized') {
-      s.close();
-      st.resetSession();
-    } else if (err.message === 'suspended') {
-      s.close();
-      st.resetSession();
+    if (err.message === 'unauthorized') return endSession();
+    if (err.message === 'suspended') {
+      endSession();
       useStore.setState({ suspended: err.data?.suspended ?? { until: 0, reason: '' } });
-    } else if (!s.active) {
+      return;
+    }
+    useStore.setState({ stuck: err.message === 'too_many' ? 'too_many' : 'offline' });
+    if (!s.active) {
       // 서버가 잠시 받지 못했다(점검, 기기를 너무 많이 켬). 이때는 저절로 다시 붙지 않으므로 직접 다시 해 본다
       setTimeout(() => socket === s && s.connect(), 3000 + Math.random() * 2000);
     }
   });
-  s.on('disconnect', () => {
+  s.on('disconnect', (reason) => {
     useStore.setState({ connected: false });
     onOffline();
+    // 서버가 먼저 끊으면 저절로 다시 붙지 않는다. 한꺼번에 몰리지 않게 조금씩 어긋나게 다시 붙는다
+    if (reason === 'io server disconnect') setTimeout(() => socket === s && s.connect(), 1000 + Math.random() * 2000);
   });
 
   s.on('init', (p: InitPayload) => {
@@ -58,11 +60,13 @@ export function connectSocket() {
   });
 
   s.on('suspended', (d: Suspended) => {
-    s.close();
-    st.resetSession();
+    endSession();
     useStore.setState({ suspended: d });
   });
-  s.on('notice', ({ text, security }: { text: string; security?: boolean }) => st.toast(text, 'info', { stay: security }));
+  s.on('notice', ({ text, security, keep }: { text: string; security?: boolean; keep?: boolean }, got?: () => void) => {
+    st.toast(text, 'info', { stay: security || keep, security });
+    got?.(); // 보여 줬다고 알려야 서버가 다시 보내지 않는다
+  });
 
   s.on('room:upsert', ({ room }: { room: Room }) => st.upsertRoom(room));
 
@@ -86,7 +90,7 @@ export function connectSocket() {
     navigator.vibrate?.(40);
   });
 
-  s.on('msg:deleted', (d: { roomId: string; id: number; unread?: number }) => st.eraseMessage(d.roomId, d.id, d.unread));
+  s.on('msg:deleted', (d: { roomId: string; id: number; unread?: number; unseen?: boolean }) => st.eraseMessage(d.roomId, d.id, d.unread, d.unseen));
   s.on('msg:reacted', (d: { roomId: string; id: number; reactions: Message['reactions'] }) => st.patchMessage(d.roomId, d.id, { reactions: d.reactions }));
 
   s.on('msg:read', ({ roomId, at }: { roomId: string; at: number }) => st.patchRoom(roomId, { peerReadAt: at }));
@@ -126,18 +130,23 @@ export function connectSocket() {
 
   // 다른 기기에서 이 기기를 로그아웃시켰다
   s.on('session:ended', () => {
-    s.close();
-    void releaseDevice();
-    st.resetSession();
+    endSession();
     st.toast('다른 기기에서 이 기기를 로그아웃했어요');
   });
 
   bindCallEvents(s);
 }
 
-export function disconnectSocket() {
+/** 이 기기에서 나간다. 어떤 까닭으로 나가든 통화, 위치, 못 보낸 글, 떠 있는 알림까지 남김없이 치운다 */
+export function endSession() {
+  hangup();
+  stopGeo();
+  clearOutbox();
+  void closeAlerts();
+  void releaseDevice();
   socket?.close();
   socket = null;
+  st.resetSession();
 }
 
 /** 답을 기다리지 않는 전송 */
@@ -145,14 +154,17 @@ export function send(event: string, data: unknown = {}) {
   socket?.emit(event, data);
 }
 
+/** 서버의 거절이 아니라 연결 때문에 못 한 것 */
+const offline = (message: string) => Object.assign(new Error(message), { code: 'offline' });
+
 /** 답을 받는 요청. 실패하면 사용자에게 보여 줄 말이 담긴 오류를 던진다 */
 export async function ask<T = Record<string, any>>(event: string, data: unknown = {}, waitMs = 8000): Promise<T> {
-  if (!socket?.connected) throw new Error('연결이 끊겼어요. 잠시 뒤 다시 시도해 주세요');
+  if (!socket?.connected) throw offline('연결이 끊겼어요. 잠시 뒤 다시 시도해 주세요');
   let res: any;
   try {
     res = await socket.timeout(waitMs).emitWithAck(event, data);
   } catch {
-    throw new Error('응답이 없어요. 연결 상태를 확인해 주세요');
+    throw offline('응답이 없어요. 연결 상태를 확인해 주세요');
   }
   if (!res?.ok) throw Object.assign(new Error(res?.error ?? '요청을 처리하지 못했어요'), { code: res?.code });
   return res as T;
@@ -165,15 +177,23 @@ interface HistoryPage {
   users?: PublicUser[];
 }
 
-export async function loadHistory(roomId: string) {
+export async function loadHistory(roomId: string, again = false) {
   try {
     const { messages, more, users } = await ask<HistoryPage>('room:history', { roomId });
     st.meet(users ?? []);
     st.setMessages(roomId, messages, more);
+    // 화면을 꺼 둔 채 다시 이어졌으면 아직 읽은 것이 아니다. 화면으로 돌아올 때 읽음이 된다
+    if (document.visibilityState !== 'visible') return;
     send('msg:read', { roomId });
     st.patchRoom(roomId, { unread: 0 });
   } catch (e) {
-    st.toast((e as Error).message, 'error');
+    if (!again) st.toast((e as Error).message, 'error');
+    // 답이 늦어 못 받았으면 빈 화면으로 두지 않고 다시 받는다 (끊긴 것이면 이어질 때 다시 받는다)
+    const waiting = () => {
+      const s = useStore.getState();
+      return s.connected && s.openRoomId === roomId && !s.messages[roomId];
+    };
+    if ((e as { code?: string }).code === 'offline') setTimeout(() => waiting() && void loadHistory(roomId, true), 3000);
   }
 }
 

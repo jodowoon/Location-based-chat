@@ -1,9 +1,10 @@
 // 앱을 쓰기 전에 거쳐야 하는 화면들: 약관 재동의, 이용 제한 안내
 import { useState } from 'react';
-import { agreeConsent, deleteAccount, logout } from '../actions';
+import { agreeConsent, logout } from '../actions';
 import Consent, { type ConsentValue } from '../components/Consent';
+import { askLeave } from '../components/LeaveSheet';
 import { FOREVER } from '../../../shared/types';
-import { confirmDialog, useStore } from '../store';
+import { useStore } from '../store';
 import { fmtDate } from '../util';
 
 /** 약관이 바뀌었거나 동의 기록이 없는 기존 회원 */
@@ -47,19 +48,7 @@ export function ConsentGate() {
       </form>
       <div className="onboarding-links">
         <button onClick={logout}>로그아웃</button>
-        <button
-          onClick={() =>
-            confirmDialog({
-              title: '계정을 삭제할까요?',
-              body: '프로필, 친구, 대화가 모두 지워지고 되돌릴 수 없어요.',
-              confirmLabel: '계정 삭제',
-              danger: true,
-              onConfirm: deleteAccount,
-            })
-          }
-        >
-          동의하지 않고 계정 삭제
-        </button>
+        <button onClick={askLeave}>동의하지 않고 계정 삭제</button>
       </div>
     </main>
   );

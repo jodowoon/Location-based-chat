@@ -67,6 +67,22 @@ services:
       - --denied-peer-ip=172.16.0.0-172.31.255.255
       - --denied-peer-ip=192.168.0.0-192.168.255.255
       - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
+      - --denied-peer-ip=224.0.0.0-255.255.255.255
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      # 이 서버의 공인 주소는 막지 않는다. 두 사람이 모두 이 서버를 거칠 때 서로의 중계 주소가 바로 그 주소다
+      # 통화(UDP)만 중계하고, 한 사람이 자리와 회선을 다 쓰지 못하게 한다 (max-bps 는 초당 바이트)
+      - --no-tcp-relay
+      - --user-quota=16
+      - --total-quota=800
+      - --max-bps=500000
       # Caddy 가 받아 둔 인증서를 쓴다 (turn.도메인). 처음 한 번은 Caddy 가 인증서를 받은 뒤 coturn 을 다시 켜야 한다
       - --cert=/caddy/caddy/certificates/acme-v02.api.letsencrypt.org-directory/turn.${DOMAIN}/turn.${DOMAIN}.crt
       - --pkey=/caddy/caddy/certificates/acme-v02.api.letsencrypt.org-directory/turn.${DOMAIN}/turn.${DOMAIN}.key

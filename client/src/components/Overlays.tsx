@@ -34,7 +34,7 @@ export function Toasts() {
             {t.text}
             {t.stay && (
               <span className="toast-actions">
-                <button onClick={showDevices}>로그인한 기기 보기</button>
+                {t.security && <button onClick={showDevices}>로그인한 기기 보기</button>}
                 <button>닫기</button>
               </span>
             )}

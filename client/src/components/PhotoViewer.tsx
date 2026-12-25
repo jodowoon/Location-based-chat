@@ -9,7 +9,7 @@ export default function PhotoViewer() {
   if (!url) return null;
   return (
     <div className="viewer" role="dialog" aria-modal="true" aria-label="사진 크게 보기" onClick={() => openPhoto(null)}>
-      {src === 'error' ? <p>사라진 사진이에요</p> : src && <img src={src} alt="대화로 받은 사진" />}
+      {src === 'gone' || src === 'error' ? <p>{src === 'gone' ? '사라진 사진이에요' : '사진을 불러오지 못했어요'}</p> : src && <img src={src} alt="대화로 받은 사진" />}
       <button className="icon-btn" aria-label="닫기">
         <IconClose />
       </button>

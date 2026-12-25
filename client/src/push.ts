@@ -1,7 +1,7 @@
 // 푸시 알림: 이 기기에서 켜고 끄기, 알림을 눌러 들어왔을 때 대화방 열기
 import { enterRoom } from './actions';
 import { ask, send } from './socket';
-import { openSheet, setTab, toast, useStore } from './store';
+import { closeProfile, closeRoom, openAdmin, openSheet, setTab, toast, useStore } from './store';
 
 export type PushState =
   | 'unsupported' // 이 브라우저는 푸시를 지원하지 않는다
@@ -118,11 +118,24 @@ export async function disablePush() {
 
 /** 이 기기의 구독을 없애고 그 주소를 돌려준다 (로그아웃할 때 서버에서도 지우려고) */
 export async function releaseDevice(): Promise<string | null> {
-  const sub = await registration?.pushManager.getSubscription().catch(() => null);
+  const sub = await (await current())?.pushManager?.getSubscription().catch(() => null);
   if (!sub) return null;
   await sub.unsubscribe().catch(() => undefined);
   return sub.endpoint;
 }
+
+/** 접속하기 전에 나가게 되면 아직 준비한 적이 없을 수 있으므로 브라우저에 물어본다 */
+const current = async () => registration ?? (await navigator.serviceWorker?.getRegistration().catch(() => undefined));
+
+/** 떠 있는 알림을 걷는다. 이미 본 대화나 끝난 전화의 알림이 남아 있지 않게 */
+export async function closeAlerts(match: (n: Notification) => boolean = () => true) {
+  const list = (await (await current())?.getNotifications?.().catch(() => [])) ?? [];
+  for (const n of list) if (match(n)) n.close();
+}
+export const closeRoomAlerts = (roomId: string, peerId?: string) =>
+  closeAlerts((n) => n.tag === `room:${roomId}` || (!!peerId && n.tag === `call:${peerId}`));
+/** 벨이 울리던 알림. 전화가 끝났는데 남아 있으면 아직 걸려 오는 것처럼 보인다 */
+export const closeRinging = () => closeAlerts((n) => n.tag.startsWith('call:') && n.requireInteraction);
 
 // ───────── 앱이 화면에 보이는지 서버에 알린다 — 보이지 않을 때만 푸시가 온다
 
@@ -138,24 +151,41 @@ function openFromUrl(url: string) {
   pendingRoom = params.get('room');
   pendingFriends = params.get('tab') === 'friends';
   pendingDevices = params.get('open') === 'devices';
+  pendingAt = Date.now();
   if (useStore.getState().ready) openPending();
 }
 
 const startParams = new URLSearchParams(location.search);
 let pendingRoom: string | null = startParams.get('room');
+let pendingAt = Date.now();
 let pendingFriends = startParams.get('tab') === 'friends';
 let pendingDevices = startParams.get('open') === 'devices';
 if (pendingRoom || pendingFriends || pendingDevices) history.replaceState(null, '', location.pathname);
 
-/** 처음 상태를 받은 뒤 부른다: 알림이 가리킨 대화방이나 친구 화면으로 간다 */
+/** 대화방이나 다른 창에 가려지지 않게 바탕 화면으로 나온다 */
+function goTo(tab: 'friends' | 'me') {
+  closeRoom();
+  closeProfile();
+  openAdmin(false);
+  openSheet(null);
+  setTab(tab);
+}
+
+/** 상태를 받을 때마다 부른다: 알림이 가리킨 대화방이나 친구 화면으로 간다 */
 export function openPending() {
-  const roomId = pendingRoom;
-  pendingRoom = null;
-  if (roomId && useStore.getState().rooms[roomId]) enterRoom(roomId);
-  if (pendingFriends) setTab('friends');
+  const { rooms, connected } = useStore.getState();
+  // 화면을 꺼 둔 사이 연결이 끊겼으면 그 방을 아직 모를 수 있다. 다시 이어져 목록을 받은 뒤에 연다
+  if (Date.now() - pendingAt > 60_000) pendingRoom = null;
+  if (pendingRoom && connected && rooms[pendingRoom]) {
+    const roomId = pendingRoom;
+    pendingRoom = null;
+    openAdmin(false);
+    enterRoom(roomId);
+  }
+  if (pendingFriends) goTo('friends');
   pendingFriends = false;
   if (pendingDevices) {
-    setTab('me');
+    goTo('me');
     openSheet('devices');
   }
   pendingDevices = false;

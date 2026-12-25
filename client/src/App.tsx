@@ -4,6 +4,7 @@ import { ConfirmDialog, Toasts } from './components/Overlays';
 import ProfileSheet from './components/ProfileSheet';
 import DevicesSheet from './components/DevicesSheet';
 import NearbySheet from './components/NearbySheet';
+import LeaveSheet from './components/LeaveSheet';
 import PinSheet from './components/PinSheet';
 import { TagFilterSheet } from './components/Tags';
 import { VisibilitySheet } from './components/Visibility';
@@ -25,12 +26,13 @@ import { useStore, openLegal } from './store';
 
 // 스토어 심사와 외부 안내용: /?legal=privacy 처럼 열면 로그인 없이 약관을 바로 보여 준다
 const linkedDoc = new URLSearchParams(location.search).get('legal');
-if (linkedDoc && linkedDoc in LEGAL_TITLES) openLegal(linkedDoc as LegalDocId);
+if (linkedDoc && Object.hasOwn(LEGAL_TITLES, linkedDoc)) openLegal(linkedDoc as LegalDocId);
 
 // 운영자 화면은 운영자만 쓰므로 필요할 때 내려받는다
 const AdminScreen = lazy(() => import('./screens/AdminScreen'));
 
 export default function App() {
+  const stuck = useStore((s) => s.stuck);
   const signedIn = useStore((s) => s.signedIn);
   const ready = useStore((s) => s.ready);
   const tab = useStore((s) => s.tab);
@@ -72,7 +74,18 @@ export default function App() {
       <div className="app">
         <div className="splash">
           <span className="splash-dot" />
-          <p>연결하는 중이에요</p>
+          <p>
+            {stuck === 'too_many'
+              ? '이 계정이 너무 많은 화면에서 열려 있어요. 다른 창이나 기기에서 닫으면 들어올 수 있어요.'
+              : stuck
+                ? '서버에 연결하지 못했어요. 계속 다시 시도하고 있어요.'
+                : '연결하는 중이에요'}
+          </p>
+          {stuck && (
+            <button className="btn primary" onClick={connectSocket}>
+              다시 시도
+            </button>
+          )}
         </div>
       </div>
     );
@@ -82,6 +95,7 @@ export default function App() {
     return (
       <div className="app">
         <ConsentGate />
+        {sheet === 'leave' && <LeaveSheet />}
         <LegalSheet />
         <ConfirmDialog />
         <Toasts />
@@ -125,6 +139,7 @@ export default function App() {
         </Suspense>
       )}
       {sheet === 'pin' && <PinSheet />}
+      {sheet === 'leave' && <LeaveSheet />}
       <ReportSheet />
       <LegalSheet />
       <PhotoViewer />

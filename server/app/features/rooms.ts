@@ -67,8 +67,8 @@ export function bind(socket: S) {
 
   handle(socket, 'room:history', async (d) => {
     const r = await requireRoom(d.roomId, uid);
-    const before = Number.isInteger(d.before) && d.before > 0 ? d.before : undefined;
-    const size = Number.isInteger(d.limit) ? Math.min(Math.max(1, d.limit), HISTORY_PAGE) : HISTORY_PAGE;
+    const before = Number.isSafeInteger(d.before) && d.before > 0 ? d.before : undefined;
+    const size = Number.isSafeInteger(d.limit) ? Math.min(Math.max(1, d.limit), HISTORY_PAGE) : HISTORY_PAGE;
     const page = await db.listMessages(r.id, uid, before, size);
     if (r.kind !== 'group') return page;
     // 단체방에는 이미 나간 사람의 말도 남아 있으므로, 누가 한 말인지 함께 알려 준다
@@ -108,7 +108,7 @@ export function bind(socket: S) {
       if (chars(text) > MESSAGE_MAX) throw new AppError(`한 번에 ${MESSAGE_MAX}자까지 보낼 수 있어요`);
       m.body = moderation.mask(text);
     }
-    if (Number.isInteger(d.replyTo)) {
+    if (Number.isSafeInteger(d.replyTo)) {
       const target = await db.getMessageFor(uid, d.replyTo);
       // 그 사이 지워졌으면 답장 표시 없이 보낸다
       if (target?.roomId === r.id && !['system', 'deleted'].includes(target.kind)) m.replyTo = target.id;
@@ -135,22 +135,27 @@ export function bind(socket: S) {
   });
 
   handle(socket, 'msg:delete', async (d) => {
-    const was = Number.isInteger(d.id) ? await db.eraseMessage(d.id, uid) : null;
+    const was = Number.isSafeInteger(d.id) ? await db.eraseMessage(d.id, uid) : null;
     if (!was) throw new AppError('지울 수 없는 메시지예요');
     if (was.kind !== 'text') storage.remove(was.body);
     const r = await db.getRoomInfo(was.roomId);
     if (!r) return;
     const gone = { roomId: r.id, id: was.id };
     io.to(userRoom(uid)).emit('msg:deleted', gone);
-    if (r.kind === 'group') emitTo(audience(r, uid), 'msg:deleted', gone);
-    // 읽기 전에 지웠으면 안 읽은 개수도 하나 줄어든다
+    // 읽기 전에 지웠으면 안 읽은 개수도 하나 줄어든다. 단체방은 사람마다 세지 않고 줄일 사람만 가린다
+    if (r.kind === 'group') {
+      const behind = await db.unreadBy(r.id, was.createdAt);
+      const all = audience(r, uid);
+      emitTo(all.filter((id) => behind.has(id)), 'msg:deleted', { ...gone, unseen: true });
+      emitTo(all.filter((id) => !behind.has(id)), 'msg:deleted', gone);
+    }
     else for (const id of audience(r, uid)) toUser(id).emit('msg:deleted', { ...gone, unread: (await db.getRoom(r.id, id))?.unread });
   });
 
   handle(socket, 'msg:react', async (d) => {
     limit(socket, 'react', 30, 10_000, '너무 빠르게 누르고 있어요. 잠시만요');
     if (!(REACTIONS as readonly string[]).includes(d.emoji)) throw new AppError('쓸 수 없는 공감이에요');
-    const m = Number.isInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
+    const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
     if (!m || !['text', 'image', 'voice'].includes(m.kind)) throw new AppError('사라진 메시지예요');
     const r = await requireRoom(m.roomId, uid);
     const reactions = await db.react(m.id, uid, d.emoji);
