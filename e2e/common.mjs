@@ -1,0 +1,62 @@
+// 화면 검사들이 함께 쓰는 것: 시험용 서버를 띄우고, 화면 없는 Chrome 으로 휴대폰 크기의 창을 연다.
+// 켜져 있는 다른 서버나 그 자료에는 손대지 않는다 — 화면 파일도 자료도 임시 폴더에 따로 만든다.
+import { chromium } from 'playwright-core';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const SHOTS = path.join(ROOT, 'e2e/shots');
+export const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'gyeot-e2e-'));
+export const DIST = path.join(TMP, 'dist');
+const node = process.execPath;
+
+/** 지금 소스로 화면을 새로 만든다 */
+export function build() {
+  const r = spawnSync(node, [path.join(ROOT, 'node_modules/vite/bin/vite.js'), 'build', '--outDir', DIST, '--logLevel', 'error'], { cwd: ROOT, stdio: 'inherit' });
+  if (r.status !== 0) throw new Error('화면을 만들지 못했습니다');
+}
+
+export async function startServer(port, env = {}) {
+  const base = `http://127.0.0.1:${port}`;
+  const full = {
+    ...process.env, PORT: String(port), HTTPS_PORT: '0', DATA_DIR: path.join(TMP, `data-${port}`), DIST_DIR: DIST, BOT_SERVER: base,
+    QUIET: '1', BACKUP_HOUR: '-1', ...env,
+  };
+  const child = spawn(node, ['--import', 'tsx', 'server/index.ts'], { cwd: ROOT, env: full, stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((resolve, reject) => {
+    child.stdout.on('data', (b) => String(b).includes('http://') && resolve());
+    child.on('exit', (code) => reject(new Error(`서버가 뜨지 않았습니다 (${code})`)));
+  });
+  return { base, env: full, child };
+}
+
+export const startBots = (server, ...args) =>
+  spawn(node, ['--import', 'tsx', 'server/tools/bots.ts', ...args], { cwd: ROOT, env: server.env, stdio: 'inherit' });
+
+/** Chrome 자리: CHROME_PATH 를 주면 그것을, 아니면 설치된 Chrome 을 쓴다 */
+export const chromeOptions = process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' };
+
+export const launch = () =>
+  chromium.launch({
+    ...chromeOptions,
+    headless: true,
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'],
+  });
+
+export function reporter() {
+  const results = [];
+  const ok = (name, cond, detail = '') => {
+    results.push([name, !!cond]);
+    console.log(`${cond ? '✓' : '✗'} ${name} ${cond ? '' : detail}`);
+  };
+  const finish = () => {
+    console.log(`\n통과 ${results.filter((r) => r[1]).length} / ${results.length}`);
+    return results.length > 0 && results.every((r) => r[1]) ? 0 : 1;
+  };
+  return { ok, finish, results };
+}
+
+export const cleanup = () => fs.rmSync(TMP, { recursive: true, force: true });

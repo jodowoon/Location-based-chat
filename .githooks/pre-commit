@@ -1,0 +1,3 @@
+#!/bin/sh
+# 저장(commit)하기 전에 형식 검사와 서버 검사를 돌린다. 켜기: git config core.hooksPath .githooks
+exec npm run -s check

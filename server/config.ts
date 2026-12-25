@@ -12,7 +12,8 @@ export const HTTPS_PORT = num(process.env.HTTPS_PORT, 3443);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
-export const DIST_DIR = path.join(ROOT, 'client/dist');
+/** 화면 파일이 있는 곳. 검사할 때는 켜져 있는 서버의 화면을 건드리지 않도록 다른 곳을 쓴다 */
+export const DIST_DIR = process.env.DIST_DIR ? path.resolve(process.env.DIST_DIR) : path.join(ROOT, 'client/dist');
 
 /** 대화와 대화방이 살아 있는 시간. 규칙: 24시간 */
 export const TTL_MS = num(process.env.TTL_MS, 24 * 60 * 60 * 1000);

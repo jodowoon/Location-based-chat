@@ -4,3 +4,7 @@ data
 *.log
 .DS_Store
 .env
+e2e/shots
+.env.*
+!.env.example
+*.enc
