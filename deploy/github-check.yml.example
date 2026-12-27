@@ -1,0 +1,28 @@
+# GitHub 자동 검사 설정. 쓰려면 .github/workflows/check.yml 로 옮겨 올린다 (workflow 권한이 있는 토큰이 필요하다)
+# 저장소에 올릴 때마다 형식 검사, 서버 검사, 화면 검사를 돌린다
+name: 검사
+on:
+  push:
+  pull_request:
+# 검사만 하므로 저장소를 읽을 수만 있으면 된다
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test:pg
+      - run: npm run e2e
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: 화면
+          path: e2e/shots
