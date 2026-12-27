@@ -23,7 +23,7 @@ npm start         # http://localhost:3000  +  휴대폰용 https://<내 IP>:3443
   - `npm run test:pg` — 같은 검사를 PostgreSQL 과 서버 2대 구성으로 돌립니다. PostgreSQL 은 시험용 내장판(PGlite), Redis 와 S3 는 흉내 낸 것을 씁니다.
   - `npm run e2e` — 화면 없는 Chrome 두세 개로 가입부터 통화까지 직접 눌러 봅니다(131가지). 결과 화면은 `e2e/shots/` 에 남습니다.
   - `npm run e2e:push` — 와이파이 주소의 https 로 열어, 구글 푸시 서비스를 실제로 거쳐 알림이 뜨는지 봅니다.
-  - `git config core.hooksPath .githooks` 를 한 번 해 두면 커밋하기 전에 형식 검사와 서버 검사가 저절로 돕니다. GitHub 에 올리면 `.github/workflows/check.yml` 이 같은 검사를 돌립니다(아직 올려 돌려 보지는 않았습니다).
+  - `git config core.hooksPath .githooks` 를 한 번 해 두면 커밋하기 전에 형식 검사와 서버 검사가 저절로 돕니다. GitHub 에서도 같은 검사를 돌리려면 `deploy/github-check.yml.example` 을 `.github/workflows/check.yml` 로 옮겨 올립니다(`workflow` 권한이 있는 토큰이 필요하고, 아직 돌려 보지는 않았습니다).
 - 부하 시험: `npm run load -- <인원> <초>` — 아래 '많은 사람이 동시에 접속할 때' 참고.
 - 운영자 화면을 보려면 `ADMIN_PHONES=01012345678 npm start` 처럼 운영자 번호를 주고 그 번호로 로그인합니다(내 정보 → 운영자 화면). 처음 들어갈 때 2단계 비밀번호를 정하는데, 이때 `npm run admin -- code` 로 나오는 번호가 필요합니다.
 
