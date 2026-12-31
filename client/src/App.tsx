@@ -20,6 +20,9 @@ import { ConsentGate, SuspendedScreen } from './screens/Gates';
 import { LEGAL_TITLES, type LegalDocId } from './legalIndex';
 import LegalSheet from './components/LegalSheet';
 import ReportSheet from './components/ReportSheet';
+import LocViewsSheet from './components/LocViewsSheet';
+import { LockScreen, LockSheet } from './components/Lock';
+import { useLock } from './lock';
 import PhotoViewer from './components/PhotoViewer';
 import { connectSocket } from './socket';
 import { useStore, openLegal } from './store';
@@ -41,6 +44,8 @@ export default function App() {
   const gated = useStore((s) => !!s.me && (s.me.needsConsent || s.me.needsBirthDate));
   const adminOpen = useStore((s) => s.adminOpen);
   const sheet = useStore((s) => s.sheet);
+  const locked = useLock((s) => s.locked);
+  const service = useStore((s) => s.service);
 
   useEffect(() => {
     if (useStore.getState().signedIn) connectSocket();
@@ -75,7 +80,9 @@ export default function App() {
         <div className="splash">
           <span className="splash-dot" />
           <p>
-            {stuck === 'too_many'
+            {stuck === 'maintenance'
+              ? (service?.text ?? '서비스를 점검하고 있어요. 잠시 뒤에 다시 와 주세요.')
+              : stuck === 'too_many'
               ? '이 계정이 너무 많은 화면에서 열려 있어요. 다른 창이나 기기에서 닫으면 들어올 수 있어요.'
               : stuck
                 ? '서버에 연결하지 못했어요. 계속 다시 시도하고 있어요.'
@@ -105,6 +112,12 @@ export default function App() {
 
   return (
     <div className="app">
+      {service && (
+        <p className={`service-bar${service.maintenance ? ' down' : ''}`} role="status">
+          {service.maintenance ? '점검 중 · ' : ''}
+          {service.text}
+        </p>
+      )}
       <main className="views">
         {/* 지도는 한 번 만든 뒤 계속 살려 둔다 — 탭을 오갈 때마다 다시 그리지 않도록 */}
         <div className="view" hidden={tab !== 'map'}>
@@ -139,6 +152,8 @@ export default function App() {
         </Suspense>
       )}
       {sheet === 'pin' && <PinSheet />}
+      {sheet === 'lock' && <LockSheet />}
+      {sheet === 'locviews' && <LocViewsSheet />}
       {sheet === 'leave' && <LeaveSheet />}
       <ReportSheet />
       <LegalSheet />
@@ -146,6 +161,7 @@ export default function App() {
       <ConfirmDialog />
       <CallOverlay />
       <Toasts />
+      {locked && <LockScreen />}
     </div>
   );
 }

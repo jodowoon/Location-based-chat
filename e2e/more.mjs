@@ -312,7 +312,7 @@ try {
   await join(c, '010-6666-0009', '운영자');
   await tab(c, 3);
   await openAdmin(c, server);
-  await c.locator('.admin-tabs button').nth(5).tap();
+  await c.locator('.admin-tabs button', { hasText: '오류' }).tap();
   ok('사용자 화면에서 난 오류를 운영자가 볼 수 있다', await seen(c.locator('.error-list li', { hasText: '시험으로 낸 오류' })));
   await c.waitForTimeout(300);
   await shot(c, '46-운영자-오류.png');

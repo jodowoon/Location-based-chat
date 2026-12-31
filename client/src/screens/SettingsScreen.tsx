@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { BIO_MAX, NICKNAME_MAX, STATUS_MAX, TAGS_MAX, type NotifyPrefs } from '../../../shared/types';
+import { BIO_MAX, NICKNAME_MAX, STATUS_MAX, TAGS_MAX, TRANSLATE_LANGS, type NotifyPrefs, type TranslateLang } from '../../../shared/types';
+import { getLang, setLang } from '../lang';
+import { useLock } from '../lock';
 import { TagPicker } from '../components/Tags';
 import { VisibilityPicker } from '../components/Visibility';
 import { logout, unblockUser, updateProfile } from '../actions';
@@ -20,6 +22,9 @@ export default function SettingsScreen() {
   const pushState = useStore((s) => s.pushState);
   const theme = useStore((s) => s.theme);
   const [pushBusy, setPushBusy] = useState(false);
+  const lockOn = useLock((s) => s.on);
+  const canTranslate = useStore((s) => s.canTranslate);
+  const [lang, setLangState] = useState<TranslateLang>(getLang());
   const [nickname, setNickname] = useState(me.nickname);
   const [bio, setBio] = useState(me.bio);
   const [status, setStatus] = useState(statusOf(me));
@@ -137,6 +142,13 @@ export default function SettingsScreen() {
       <section className="card visibility-card">
         <h2>내 위치 공개</h2>
         <VisibilityPicker />
+        {(me.minor || me.guarded) && (
+          <p className="youth-note">
+            {me.guarded
+              ? '보호자의 요청으로 보호 제한이 걸려 있어요. 위치를 모두에게 공개할 수 없고, 친구가 아닌 사람과는 새로 대화를 시작할 수 없어요.'
+              : '청소년 계정이에요. 친구가 아닌 성인과는 지도에서 서로 보이지 않고, 새로 대화를 시작할 수 없어요.'}
+          </p>
+        )}
       </section>
 
       <section className="card switches">
@@ -271,11 +283,57 @@ export default function SettingsScreen() {
 
       <button className="card nav-row devices-entry" onClick={() => openSheet('pin')}>
         <span>
-          <b>2단계 비밀번호</b>
-          <small>{me.pinResetAt ? '누군가 초기화를 부탁했어요. 눌러서 확인해 주세요' : me.hasPin ? '켜져 있어요. 새 기기에서 로그인할 때 한 번 더 물어요' : '문자 인증이 뚫려도 계정을 지킬 수 있게 숫자 6자리를 정해 주세요'}</small>
+          <b>2단계 인증</b>
+          <small>
+            {me.pinResetAt
+              ? '누군가 초기화를 부탁했어요. 눌러서 확인해 주세요'
+              : me.hasTotp || me.passkeys
+                ? `켜져 있어요. 새 기기에서는 ${me.hasTotp && me.passkeys ? '인증 앱이나 패스키로' : me.hasTotp ? '인증 앱으로' : '패스키로'} 확인해요`
+                : me.hasPin
+                  ? '켜져 있어요. 인증 앱이나 패스키를 더하면 더 안전해요'
+                  : '문자 인증이 뚫려도 계정을 지킬 수 있게 숫자 6자리를 정해 주세요'}
+          </small>
         </span>
         <IconChevron size={20} />
       </button>
+
+      <button className="card nav-row devices-entry" onClick={() => openSheet('lock')}>
+        <span>
+          <b>앱 잠금</b>
+          <small>{lockOn ? '켜져 있어요. 앱을 열 때 번호를 물어요' : '앱을 열 때 번호나 지문·얼굴을 묻게 할 수 있어요'}</small>
+        </span>
+        <IconChevron size={20} />
+      </button>
+
+      <button className="card nav-row devices-entry" onClick={() => openSheet('locviews')}>
+        <span>
+          <b>내 위치를 본 사람</b>
+          <small>내 핀이 누구의 지도에 보였는지, 언제 위치를 내보냈는지 볼 수 있어요</small>
+        </span>
+        <IconChevron size={20} />
+      </button>
+
+      {canTranslate && (
+        <label className="card nav-row lang-row">
+          <span>
+            <b>번역해서 볼 말</b>
+            <small>메시지를 길게 눌러 번역할 때 이 말로 바꿔요. 누른 메시지만 번역 서비스로 보내요</small>
+          </span>
+          <select
+            value={lang}
+            onChange={(e) => {
+              setLang(e.target.value as TranslateLang);
+              setLangState(e.target.value as TranslateLang);
+            }}
+          >
+            {Object.entries(TRANSLATE_LANGS).map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
 
       <button className="card nav-row devices-entry" onClick={() => openSheet('devices')}>
         <span>

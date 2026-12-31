@@ -2,7 +2,8 @@
 // 화면에 보여 줄 끝 4자리만 남긴다.
 import crypto from 'node:crypto';
 import { ADMIN_PHONES, OTP_MAX_TRIES, OTP_PER_DAY, OTP_RESEND_MS, OTP_TTL_MS, PIN_RESET_MS, SIGNUP_TICKET_MS } from './config';
-import { adminPhoneHashes, authStore, pins } from './db';
+import { adminPhoneHashes, authStore, pins, second } from './db';
+import { checkTotp } from './second';
 import { hashPin, hmac, pinMatches } from './keys';
 import { sms, smsIsDev } from './sms';
 import { PIN_LENGTH } from '../shared/types';
@@ -187,6 +188,34 @@ export async function checkPin(userId: string, pin: unknown): Promise<void> {
   throw new AuthError(`2단계 비밀번호가 맞지 않아요 (${t.left}번 더 시도할 수 있어요)`, 400, 'pin_wrong');
 }
 
+/** 인증 앱의 코드를 확인한다. 틀린 횟수는 2단계 비밀번호와 함께 센다 */
+export async function checkTotpCode(userId: string, code: unknown): Promise<void> {
+  const totp = await second.totp(userId);
+  if (!totp) throw new AuthError('인증 앱을 이어 두지 않았어요', 400);
+  const t = await pins.addTry(userId);
+  if (!t) throw new AuthError('여러 번 틀려서 잠겼어요. 한 시간 뒤에 다시 시도해 주세요', 429, 'pin_locked');
+  const step = checkTotp(totp.secret, typeof code === 'string' ? code.replace(/\D/g, '') : code, totp.step);
+  if (step !== null && (await second.useTotpStep(userId, step))) {
+    await pins.passed(userId);
+    return;
+  }
+  if (!t.left) {
+    await pins.lock(userId);
+    throw new AuthError('여러 번 틀려서 한 시간 동안 잠겼어요', 429, 'pin_locked');
+  }
+  throw new AuthError(`인증 앱의 코드가 맞지 않아요 (${t.left}번 더 시도할 수 있어요)`, 400, 'pin_wrong');
+}
+
+/** 새 기기에서 무엇으로 확인할 수 있는가. 인증 앱이나 패스키를 둔 사람은 그것으로만 들어온다 (여섯 자리 숫자보다 강하므로) */
+export async function secondMethods(userId: string): Promise<{ pin: boolean; totp: boolean; passkey: boolean }> {
+  const totp = !!(await second.totp(userId));
+  const passkey = (await second.passkeys(userId)).length > 0;
+  return { pin: !totp && !passkey, totp, passkey };
+}
+
+/** 패스키 로그인에 줄 일회용 값. 표마다 하나로 정해져 따로 적어 둘 필요가 없다 */
+export const passkeyChallenge = (ticket: string) => Buffer.from(hmac('passkey-login', ticket), 'hex').toString('base64url');
+
 export async function createPin(userId: string, pin: unknown, sessionSince: number): Promise<void> {
   if (!(await pins.create(userId, await hashPin(cleanPin(pin)), sessionSince))) throw new AuthError('다른 기기에서 이미 비밀번호를 정했어요');
 }
@@ -212,3 +241,18 @@ export const isStaffPhone = (phoneHash: string) => adminPhoneHashes.has(phoneHas
 export const askPinReset = (userId: string) => pins.askReset(userId, Date.now() + PIN_RESET_MS);
 
 export const sweep = () => authStore.sweep();
+
+// ───────── 이의 제기 표
+// 정지된 사람은 로그인할 수 없으므로, 정지를 알릴 때 이의를 낼 수 있는 표를 함께 준다. 서버에 두지 않고 서명으로 확인한다.
+
+const APPEAL_TICKET_MS = 24 * 3_600_000;
+export function appealTicket(userId: string): string {
+  const until = Date.now() + APPEAL_TICKET_MS;
+  return `${userId}.${until}.${hmac('appeal', `${userId}.${until}`)}`;
+}
+export function peekAppealTicket(ticket: unknown): string | null {
+  const m = typeof ticket === 'string' && ticket.length < 200 ? /^([\w-]{6,40})\.(\d{13})\.([0-9a-f]{64})$/.exec(ticket) : null;
+  if (!m || Number(m[2]) < Date.now()) return null;
+  const good = hmac('appeal', `${m[1]}.${m[2]}`);
+  return crypto.timingSafeEqual(Buffer.from(good), Buffer.from(m[3])) ? m[1] : null;
+}

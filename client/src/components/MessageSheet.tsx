@@ -14,10 +14,12 @@ interface Props {
   onTranslate?: () => void;
   /** 단체방의 방장일 때만 */
   onNotice?: () => void;
+  /** 푼 글을 복사할 때 (비밀 메시지) */
+  onCopy?: () => void;
   onClose: () => void;
 }
 
-export default function MessageSheet({ message: m, onReply, onForward, onTranslate, onNotice, onClose }: Props) {
+export default function MessageSheet({ message: m, onReply, onForward, onTranslate, onNotice, onCopy, onClose }: Props) {
   const meId = useStore((s) => s.me?.id);
   const mine = m.senderId === meId;
   const act = (job: () => void) => () => {
@@ -45,7 +47,12 @@ export default function MessageSheet({ message: m, onReply, onForward, onTransla
             <IconCopy size={21} /> 복사
           </button>
         )}
-        {m.kind !== 'poll' && (
+        {m.kind === 'secret' && onCopy && (
+          <button onClick={act(onCopy)}>
+            <IconCopy size={21} /> 복사
+          </button>
+        )}
+        {m.kind !== 'poll' && m.kind !== 'secret' && (
           <button onClick={act(onForward)}>
             <IconForward size={21} /> 전달
           </button>

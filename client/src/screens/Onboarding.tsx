@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { NICKNAME_MAX, PIN_LENGTH } from '../../../shared/types';
 import Consent, { type ConsentValue } from '../components/Consent';
-import { askPinReset, enterPin, requestCode, signUp, verifyCode, type CodeSent } from '../actions';
+import { askPinReset, enterPasskey, enterPin, enterTotp, requestCode, signUp, verifyCode, type CodeSent, type SecondMethods } from '../actions';
+import { passkeyOk } from '../passkey';
 import { confirmDialog, toast } from '../store';
 import { chars, fmtDateTime } from '../util';
 
@@ -26,6 +27,8 @@ export default function Onboarding() {
   const [pin, setPin] = useState('');
   /** 2단계 비밀번호를 초기화해 달라고 했다면 풀리는 시각 */
   const [resetAt, setResetAt] = useState<number | null>(null);
+  /** 새 기기에서 무엇으로 확인하는가. 인증 앱이나 패스키를 둔 사람은 그것으로만 */
+  const [methods, setMethods] = useState<SecondMethods>({ pin: true, totp: false, passkey: false });
   const [consent, setConsent] = useState<ConsentValue>({ ready: false, birthDate: null });
   const [sent, setSent] = useState<(CodeSent & { at: number }) | null>(null);
   const [busy, setBusy] = useState(false);
@@ -86,6 +89,7 @@ export default function Onboarding() {
     if ('pinTicket' in res) {
       setTicket(res.pinTicket);
       setResetAt(res.resetAt);
+      setMethods(res.methods ?? { pin: true, totp: false, passkey: false });
       setPin('');
       setStep('pin');
     } else if ('ticket' in res) {
@@ -98,13 +102,23 @@ export default function Onboarding() {
     if (busy || value.length !== PIN_LENGTH) return;
     setBusy(true);
     setError(null);
-    const res = await enterPin(ticket, value);
+    const res = await (methods.pin ? enterPin : enterTotp)(ticket, value);
     setBusy(false);
     if ('error' in res) {
       setPin('');
       return failed(res);
     }
     toast('다시 오셨네요. 반가워요');
+  };
+
+  const byPasskey = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const res = await enterPasskey(ticket);
+    setBusy(false);
+    if (res && 'error' in res) return failed(res);
+    if (res) toast('다시 오셨네요. 반가워요');
   };
 
   const forgotPin = () =>
@@ -133,6 +147,7 @@ export default function Onboarding() {
       // 그 사이에 다른 기기에서 먼저 가입했다
       setTicket(res.pinTicket);
       setResetAt(res.resetAt);
+      setMethods(res.methods ?? { pin: true, totp: false, passkey: false });
       setBusy(false);
       setStep('pin');
     }
@@ -242,20 +257,34 @@ export default function Onboarding() {
 
       {step === 'pin' && (
         <>
-          <h2>2단계 비밀번호를 입력해 주세요</h2>
-          <p className="lead small">이 번호에 정해 둔 숫자 {PIN_LENGTH}자리예요.</p>
+          <h2>{methods.pin ? '2단계 비밀번호를 입력해 주세요' : methods.totp ? '인증 앱의 코드를 입력해 주세요' : '패스키로 확인해 주세요'}</h2>
+          <p className="lead small">
+            {methods.pin
+              ? `이 번호에 정해 둔 숫자 ${PIN_LENGTH}자리예요.`
+              : methods.totp
+                ? '인증 앱에 지금 보이는 여섯 자리예요. 30초마다 바뀌어요.'
+                : '패스키를 만든 기기의 지문·얼굴·기기 암호로 확인해요.'}
+          </p>
+          {methods.passkey && (
+            <button type="button" className="btn light wide passkey-btn" disabled={busy || !passkeyOk()} onClick={byPasskey}>
+              패스키로 확인
+            </button>
+          )}
+          {methods.passkey && !passkeyOk() && <p className="dev-note">이 주소에서는 패스키를 쓸 수 없어요. 패스키를 만든 주소(https 이름 주소)로 열어 주세요.</p>}
+          {methods.passkey && !methods.totp && error && <p className="form-error">{error}</p>}
           <form
+            hidden={!methods.pin && !methods.totp}
             onSubmit={(e) => {
               e.preventDefault();
               checkPin(pin);
             }}
           >
-            <label htmlFor="pin">2단계 비밀번호</label>
+            <label htmlFor="pin">{methods.pin ? '2단계 비밀번호' : '인증 앱의 코드'}</label>
             <input
               id="pin"
               ref={pinRef}
               className="code"
-              type="password"
+              type={methods.pin ? 'password' : 'text'}
               inputMode="numeric"
               autoComplete="off"
               maxLength={PIN_LENGTH}
@@ -274,7 +303,7 @@ export default function Onboarding() {
             </button>
           </form>
           <div className="onboarding-links">
-            {!resetAt && <button onClick={forgotPin}>비밀번호를 잊었어요</button>}
+            {!resetAt && <button onClick={forgotPin}>{methods.pin ? '비밀번호를 잊었어요' : '확인할 방법을 잃어버렸어요'}</button>}
             <button
               onClick={() => {
                 setStep('phone');

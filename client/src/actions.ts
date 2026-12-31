@@ -1,10 +1,12 @@
 // 사용자가 누른 동작들. 실패하면 이유를 알림 띠로 보여 준다.
-import type { InitPayload, Me, Message, NotifyPrefs, PublicUser, ReplyRef, ReportReason, Room, Visibility } from '../../shared/types';
+import type { Appeal, Sanction, Suspended, E2eKey, InitPayload, Me, Message, NotifyPrefs, PublicUser, ReplyRef, ReportReason, Room, Visibility } from '../../shared/types';
 import * as st from './store';
 import { toast, useStore } from './store';
 import { enqueue } from './outbox';
 import { ask, connectSocket, endSession, loadHistory } from './socket';
 import { resizePhoto } from './util';
+import { PasskeyCancelled, usePasskey } from './passkey';
+import { seal } from './e2e';
 import { resendLocation } from './geo';
 
 const fail = (e: unknown) => toast((e as Error).message, 'error');
@@ -37,7 +39,13 @@ export async function requestCode(phone: string, requestId?: string): Promise<Co
   return (await post('/api/auth/request', { phone, requestId })).data;
 }
 
-export type Entered = { state: 'in' } | { ticket: string } | { pinTicket: string; resetAt: number | null } | { error: string; code?: string };
+/** 새 기기에서 무엇으로 확인할 수 있는가 */
+export interface SecondMethods {
+  pin: boolean;
+  totp: boolean;
+  passkey: boolean;
+}
+export type Entered = { state: 'in' } | { ticket: string } | { pinTicket: string; resetAt: number | null; methods?: SecondMethods } | { error: string; code?: string };
 
 /** 서버의 답이 "들어왔다"면 연결까지 하고, 더 물어볼 것이 남았으면 그대로 돌려준다 */
 async function enter(path: string, body: object): Promise<Entered> {
@@ -51,6 +59,19 @@ async function enter(path: string, body: object): Promise<Entered> {
 /** 이미 가입한 번호면 바로 들어가거나('in') 2단계 비밀번호를 넣을 표를, 처음이면 닉네임을 정할 표를 받는다 */
 export const verifyCode = (phone: string, code: string, requestId: string) => enter('/api/auth/verify', { phone, code, requestId });
 export const enterPin = (ticket: string, pin: string) => enter('/api/auth/pin', { ticket, pin });
+export const enterTotp = (ticket: string, code: string) => enter('/api/auth/totp', { ticket, code });
+
+/** 패스키로 들어온다. 기기의 창을 닫았으면 null */
+export async function enterPasskey(ticket: string): Promise<Entered | null> {
+  const { ok, data } = await post('/api/auth/passkey/options', { ticket });
+  if (!ok) return data;
+  if (!data.allow?.length) return { error: '이 주소에서 만든 패스키가 없어요. 패스키를 만든 주소로 열어 주세요' };
+  try {
+    return await enter('/api/auth/passkey', { ticket, cred: await usePasskey(data) });
+  } catch (e) {
+    return e instanceof PasskeyCancelled ? null : { error: (e as Error).message };
+  }
+}
 
 /** 비밀번호를 잊었다. 언제 풀리는지 돌려준다 */
 export const askPinReset = async (ticket: string): Promise<{ resetAt: number } | { error: string; code?: string }> => (await post('/api/auth/pin-reset', { ticket })).data;
@@ -108,6 +129,22 @@ export async function forwardMessage(id: number, roomIds: string[]): Promise<boo
       st.addMessage(message);
     }
     toast(sent.length > 1 ? `${sent.length}곳에 전달했어요` : '전달했어요');
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+}
+
+/** 비밀 메시지를 이 기기에서 잠가 보낸다. 줄을 서지 않고 바로 보낸다 — 잠근 뒤에는 받는 기기를 바꿀 수 없어서다 */
+export async function sendSecret(roomId: string, text: string, devices: E2eKey[], replyTo?: ReplyRef): Promise<boolean> {
+  const me = useStore.getState().me;
+  if (!me) return false;
+  try {
+    const body = await seal(text, roomId, me.id, devices);
+    const { message, room } = await ask<{ message: Message; room: Room }>('msg:send', { roomId, kind: 'secret', body, replyTo: replyTo?.id });
+    st.upsertRoom(room);
+    st.addMessage(message);
     return true;
   } catch (e) {
     fail(e);
@@ -307,4 +344,19 @@ export async function deleteAccount(pin?: string): Promise<string | null> {
   }
   endSession();
   return null;
+}
+
+/** 이용 제한에 대한 이의 제기. 정지된 사람은 로그인할 수 없으므로 정지를 알릴 때 받은 표로 낸다 */
+export interface AppealState {
+  suspended: Suspended | null;
+  sanction: Sanction | null;
+  appeal: Appeal | null;
+}
+export async function appealStatus(ticket: string | undefined): Promise<AppealState | null> {
+  const { ok, data } = await post('/api/appeal/status', { ticket });
+  return ok ? data : null;
+}
+export async function sendAppeal(ticket: string | undefined, text: string): Promise<AppealState | string> {
+  const { ok, data } = await post('/api/appeal', { ticket, text });
+  return ok ? data : (data.error as string);
 }

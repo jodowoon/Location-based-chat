@@ -11,6 +11,12 @@ import { AppError, dropNul } from './validate';
 
 export interface SocketData {
   uid: string;
+  /** 운영자인가 (점검 중에도 들어올 수 있다) */
+  admin: boolean;
+  /** 청소년 보호 대상인가 */
+  minor: boolean;
+  /** 보호자의 요청으로 제한이 걸려 있다 */
+  guarded: boolean;
   name: string;
   sessionId: string;
   /** 약관 동의(또는 생년월일)가 아직 없어 동의 화면에 묶여 있다 */
@@ -36,6 +42,10 @@ export interface SocketData {
   since: number;
   /** 휴대폰인가. 위치는 들고 다니는 기기의 것을 먼저 믿는다 */
   phone: boolean;
+  /** 잇는 중인 인증 앱의 비밀값 (코드를 한 번 맞혀야 저장한다) */
+  totpPending?: string;
+  /** 만드는 중인 패스키에 준 일회용 값 */
+  passkeyChallenge?: string;
 }
 
 export type S = Socket<any, any, any, SocketData>;

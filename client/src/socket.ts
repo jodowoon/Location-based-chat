@@ -1,11 +1,12 @@
 import { io, type Socket } from 'socket.io-client';
-import type { InitPayload, Message, PublicUser, Room, RoomPatch, Suspended } from '../../shared/types';
+import type { InitPayload, Message, PublicUser, Room, RoomPatch, ServiceNotice, Suspended } from '../../shared/types';
 import * as st from './store';
 import { useStore } from './store';
 import { bindCallEvents, hangup, onOffline, onOnline } from './call';
 import { nameOf, previewOf } from './util';
 import { resendLocation, stopGeo } from './geo';
 import { clearOutbox, restoreOutbox, resumeOutbox } from './outbox';
+import { forgetDevice, registerDevice } from './e2e';
 import { closeAlerts, openPending, releaseDevice, reportVisibility, syncPush } from './push';
 
 let socket: Socket | null = null;
@@ -18,7 +19,7 @@ export function connectSocket() {
   // 웹소켓만 쓴다 — 서버가 여러 프로세스로 나뉘어 있어도 연결 하나가 한 프로세스에 그대로 붙는다
   const s = (socket = io({ transports: ['websocket'], reconnectionDelayMax: 4000, randomizationFactor: 0.8 }));
 
-  s.on('connect_error', (err: Error & { data?: { suspended?: Suspended } }) => {
+  s.on('connect_error', (err: Error & { data?: { suspended?: Suspended; service?: ServiceNotice | null } }) => {
     // 서버가 이 열쇠를 모른다 → 처음 화면으로
     if (err.message === 'unauthorized') return endSession();
     if (err.message === 'suspended') {
@@ -26,7 +27,8 @@ export function connectSocket() {
       useStore.setState({ suspended: err.data?.suspended ?? { until: 0, reason: '' } });
       return;
     }
-    useStore.setState({ stuck: err.message === 'too_many' ? 'too_many' : 'offline' });
+    if (err.message === 'maintenance') useStore.setState({ stuck: 'maintenance', service: err.data?.service ?? null, ready: false });
+    else useStore.setState({ stuck: err.message === 'too_many' ? 'too_many' : 'offline' });
     if (!s.active) {
       // 서버가 잠시 받지 못했다(점검, 기기를 너무 많이 켬). 이때는 저절로 다시 붙지 않으므로 직접 다시 해 본다
       setTimeout(() => socket === s && s.connect(), 3000 + Math.random() * 2000);
@@ -48,6 +50,7 @@ export function connectSocket() {
     openPending();
     onOnline(p.ringing);
     restoreOutbox();
+    if (!p.me.needsConsent) void registerDevice(p.me.id);
     resumeOutbox();
     const open = useStore.getState().openRoomId;
     if (open) loadHistory(open);
@@ -59,6 +62,7 @@ export function connectSocket() {
     if (me && (me.needsConsent || me.needsBirthDate)) s.disconnect().connect();
   });
 
+  s.on('service', (service: ServiceNotice | null) => useStore.setState({ service }));
   s.on('suspended', (d: Suspended) => {
     endSession();
     useStore.setState({ suspended: d });
@@ -140,6 +144,8 @@ export function connectSocket() {
 
 /** 이 기기에서 나간다. 어떤 까닭으로 나가든 통화, 위치, 못 보낸 글, 떠 있는 알림까지 남김없이 치운다 */
 export function endSession() {
+  const was = useStore.getState().me?.id;
+  if (was) void forgetDevice(was);
   hangup();
   stopGeo();
   clearOutbox();

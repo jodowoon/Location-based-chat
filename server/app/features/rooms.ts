@@ -8,7 +8,7 @@ import {
   FORWARD_MAX, HISTORY_PAGE, MENTION_MAX, MESSAGE_MAX, POLL_MAX_OPTIONS, POLL_OPTION_MAX, POLL_Q_MAX, REACTIONS, TRANSLATE_LANGS, VOICE_MAX_SEC, parsePoll,
 } from '../../../shared/types';
 import type { Message, TranslateLang } from '../../../shared/types';
-import { audience, counters, emitTo, handle, hiddenOf, io, limit, listen, peerOf, requireRoom, requireUser, toUser, tooFast, userRoom, type S } from '../io';
+import { audience, counters, emitTo, friendsOf, handle, hiddenOf, io, limit, listen, peerOf, requireRoom, requireUser, toUser, tooFast, userRoom, type S } from '../io';
 import { copyChatFile, saveChatPhoto, saveVoice } from '../media';
 import { AppError, chars, newId } from '../validate';
 import { iconOf } from './calls';
@@ -19,9 +19,41 @@ const summary = (m: Message) =>
   m.kind === 'image' ? '사진을 보냈어요'
   : m.kind === 'voice' ? '음성 메시지를 보냈어요'
   : m.kind === 'poll' ? `투표: ${parsePoll(m.body)?.q ?? ''}`
+  : m.kind === 'secret' ? '비밀 메시지를 보냈어요'
   : chars(m.body) > 80 ? `${[...m.body].slice(0, 80).join('')}…` : m.body;
 
 const isFile = (kind: Message['kind']) => kind === 'image' || kind === 'voice';
+
+const B64 = (min: number, max: number) => new RegExp(`^[\\w-]{${min},${max}}$`);
+
+/**
+ * 비밀 메시지 봉투를 살핀다. 서버는 안의 글을 읽을 수 없으므로 겉모양과 "누가 누구에게"만 확인한다:
+ * 보낸 기기가 지금 이 연결의 기기이고, 그 기기가 올려 둔 열쇠로 보냈으며, 받는 기기가 이 방 두 사람의 기기뿐인지.
+ */
+async function cleanEnvelope(raw: unknown, socket: S, r: db.RoomInfo): Promise<string> {
+  const bad = () => new AppError('비밀 메시지를 보낼 수 없어요. 대화방을 다시 열어 주세요', 'e2e');
+  if (typeof raw !== 'string' || raw.length > 16_000) throw bad();
+  let e: any;
+  try {
+    e = JSON.parse(raw);
+  } catch {
+    throw bad();
+  }
+  const str = (v: unknown, re: RegExp): v is string => typeof v === 'string' && re.test(v);
+  if (e?.v !== 1 || e.sid !== socket.data.sessionId || !str(e.spk, B64(87, 87)) || !str(e.epk, B64(87, 87)) || !str(e.iv, B64(16, 16)) || !str(e.ct, B64(22, 8000))) throw bad();
+  if (!e.to || typeof e.to !== 'object' || Array.isArray(e.to)) throw bad();
+  const devices = await db.e2e.of(r.members);
+  const mine = devices.find((k) => k.sessionId === e.sid);
+  if (!mine || mine.pub !== e.spk) throw bad();
+  const peer = peerOf(r, socket.data.uid);
+  const to: Record<string, string> = {};
+  for (const [sid, wrapped] of Object.entries(e.to).slice(0, 24)) {
+    if (!devices.some((k) => k.sessionId === sid) || !str(wrapped, B64(40, 120))) throw bad();
+    to[sid] = wrapped;
+  }
+  if (!devices.some((k) => k.userId === peer && to[k.sessionId])) throw new AppError('상대가 비밀 메시지를 받을 수 있는 기기로 들어와 있지 않아요', 'e2e_peer');
+  return JSON.stringify({ v: 1, sid: e.sid, spk: e.spk, epk: e.epk, iv: e.iv, ct: e.ct, to });
+}
 
 /** 투표의 질문과 고를 것을 다듬는다 */
 function cleanPoll(d: any): { body: string; multi: boolean; options: number } {
@@ -78,7 +110,13 @@ export function bind(socket: S) {
     const peer = await requireUser(d.peerId);
     if (peer.id === uid) throw new AppError('나에게는 대화를 걸 수 없어요');
     if (await db.isBlockedEither(uid, peer.id)) throw new AppError('대화할 수 없는 상대예요');
-    if (!(await db.getRoomBetween(uid, peer.id))) limit(socket, 'open', 60, 3_600_000, '새 대화를 너무 많이 열었어요. 잠시 뒤에 다시 해 주세요');
+    if (!(await db.getRoomBetween(uid, peer.id))) {
+      // 처음 말을 거는 사이: 성인과 청소년은 친구가 아니면 대화를 열 수 없다. 어느 쪽인지 드러나지 않게 같은 말로 거절한다
+      const friends = friendsOf.get(uid)?.has(peer.id) ?? false;
+      if (!friends && (await db.minorOf(peer.id)) !== socket.data.minor) throw new AppError('대화할 수 없는 상대예요');
+      if (!friends && (socket.data.guarded || (await db.guardedOf(peer.id)))) throw new AppError(socket.data.guarded ? '보호자의 요청으로 친구가 아닌 사람과는 새 대화를 열 수 없어요' : '대화할 수 없는 상대예요');
+      limit(socket, 'open', 60, 3_600_000, '새 대화를 너무 많이 열었어요. 잠시 뒤에 다시 해 주세요');
+    }
     const r = await db.ensureRoom(newId(), uid, peer.id);
     const room = await db.getRoom(r.id, uid);
     // 같은 계정의 다른 기기에도 방이 생기게
@@ -121,6 +159,12 @@ export function bind(socket: S) {
       m.kind = 'poll';
       m.body = poll.body;
       m.poll = poll;
+    } else if (d.kind === 'secret') {
+      if (r.kind !== 'direct') throw new AppError('비밀 메시지는 1:1 대화에서만 보낼 수 있어요');
+      // 신고를 받아도 운영자가 내용을 확인할 길이 없으므로 청소년에게는 열지 않는다
+      if (socket.data.minor || (await db.minorOf(peerOf(r, uid) ?? ''))) throw new AppError('비밀 메시지를 쓸 수 없는 대화예요', 'e2e_off');
+      m.kind = 'secret';
+      m.body = await cleanEnvelope(d.body, socket, r);
     } else if (d.kind === 'image') {
       limit(socket, 'photo', 8, 60_000, '사진을 너무 빠르게 보내고 있어요. 잠시만요');
       m.kind = 'image';
@@ -191,7 +235,7 @@ export function bind(socket: S) {
     limit(socket, 'react', 30, 10_000, '너무 빠르게 누르고 있어요. 잠시만요');
     if (!(REACTIONS as readonly string[]).includes(d.emoji)) throw new AppError('쓸 수 없는 공감이에요');
     const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
-    if (!m || !['text', 'image', 'voice', 'poll'].includes(m.kind)) throw new AppError('사라진 메시지예요');
+    if (!m || !['text', 'image', 'voice', 'poll', 'secret'].includes(m.kind)) throw new AppError('사라진 메시지예요');
     const r = await requireRoom(m.roomId, uid);
     const reactions = await db.react(m.id, uid, d.emoji);
     emitTo([uid, ...audience(r, uid)], 'msg:reacted', { roomId: r.id, id: m.id, reactions });
@@ -227,6 +271,13 @@ export function bind(socket: S) {
     }
     if (!sent.length) throw new AppError('사라진 대화방이에요');
     return { sent };
+  });
+
+  // 비밀 메시지를 받을 수 있는 기기들의 열쇠 (이 방의 두 사람 것만)
+  handle(socket, 'e2e:keys', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    if (r.kind !== 'direct') throw new AppError('비밀 메시지는 1:1 대화에서만 보낼 수 있어요');
+    return { keys: await db.e2e.of(r.members), sessionId: socket.data.sessionId };
   });
 
   handle(socket, 'poll:vote', async (d) => {

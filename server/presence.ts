@@ -25,6 +25,8 @@ export interface Entry {
   local: boolean;
   /** 휴대폰이 알려 준 위치인가 */
   phone: boolean;
+  /** 청소년 보호 대상인가. 보는 쪽에는 보내지 않고, 성인과 청소년을 서로 보이지 않게 가르는 데만 쓴다 */
+  minor: boolean;
 }
 
 interface Full {
@@ -36,6 +38,7 @@ interface Full {
   vis: Shown;
   p: PublicUser;
   phone: boolean;
+  minor?: boolean;
 }
 
 /** 프로세스끼리 주고받는 변경 묶음 */
@@ -98,7 +101,7 @@ function unplace(e: Entry) {
 function put(f: Full, local: boolean): void {
   let e = entries.get(f.id);
   if (!e) {
-    e = { ...f, key: '', pv: 1, local };
+    e = { ...f, minor: !!f.minor, key: '', pv: 1, local };
     entries.set(f.id, e);
   } else {
     if (e.p !== f.p) {
@@ -111,6 +114,7 @@ function put(f: Full, local: boolean): void {
     e.at = f.at;
     e.vis = f.vis;
     e.phone = f.phone;
+    e.minor = !!f.minor;
     e.local = local;
   }
   place(e, keyOf(f.lat, f.lng));
@@ -120,7 +124,7 @@ function put(f: Full, local: boolean): void {
 const PHONE_FIRST_MS = 60_000;
 
 /** 이 프로세스에 붙은 사람의 위치가 왔다. 처음 보는 사람이면 profile 이 있어야 한다 */
-export function setLocation(id: string, lat: number, lng: number, vis: Shown, phone: boolean, profile?: PublicUser): void {
+export function setLocation(id: string, lat: number, lng: number, vis: Shown, phone: boolean, minor: boolean, profile?: PublicUser): void {
   const e = entries.get(id);
   const p = e?.p ?? profile;
   if (!p) return;
@@ -128,7 +132,7 @@ export function setLocation(id: string, lat: number, lng: number, vis: Shown, ph
   if (!phone && e?.phone && e.on && Date.now() - e.at < PHONE_FIRST_MS) return;
   // 다른 프로세스가 이 사람을 모를 수 있을 때는 프로필까지 통째로, 이미 알 때는 자리만 보낸다
   const known = !!e && e.local && e.on && e.vis === vis && e.phone === phone;
-  const full: Full = { id, lat, lng, on: true, at: Date.now(), vis, p, phone };
+  const full: Full = { id, lat, lng, on: true, at: Date.now(), vis, p, phone, minor };
   put(full, true);
   if (known && !outFull.has(id)) outLoc.set(id, [lat, lng]);
   else outFull.set(id, full);
@@ -182,7 +186,7 @@ export function applyRemote(w: Wire): void {
   }
   for (let i = 0; i + 2 < w.loc.length; i += 3) {
     const e = entries.get(w.loc[i] as string);
-    if (e) put({ id: e.id, lat: w.loc[i + 1] as number, lng: w.loc[i + 2] as number, on: true, at: now, vis: e.vis, p: e.p, phone: e.phone }, false);
+    if (e) put({ id: e.id, lat: w.loc[i + 1] as number, lng: w.loc[i + 2] as number, on: true, at: now, vis: e.vis, p: e.p, phone: e.phone, minor: e.minor }, false);
   }
   for (const id of w.on) setOnline(id, true, false);
   for (const id of w.off) setOnline(id, false, false);
@@ -195,7 +199,7 @@ export function* snapshotLocal(size = 1000): Generator<Wire> {
   const wire = (): Wire => ({ loc: [], on: [], off: [], rm: [], prof: [], full });
   for (const e of entries.values()) {
     if (!e.local) continue;
-    full.push({ id: e.id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis: e.vis, p: e.p, phone: e.phone });
+    full.push({ id: e.id, lat: e.lat, lng: e.lng, on: e.on, at: e.at, vis: e.vis, p: e.p, phone: e.phone, minor: e.minor });
     if (full.length >= size) {
       yield wire();
       full = [];

@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import * as storage from '../storage';
 import { stripPhoto } from './strip';
 import { AppError } from './validate';
+import * as db from '../db';
+import { SCAN_FAIL, SCAN_TOKEN, SCAN_URL } from '../config';
 import { PHOTO_MAX_BYTES, VOICE_MAX_BYTES } from '../../shared/types';
 
 function decode(dataUrl: unknown, type: RegExp, maxBytes: number, what: string): { buf: Buffer; sub: string } {
@@ -26,16 +28,45 @@ function decodeImage(dataUrl: unknown, maxBytes: number): { buf: Buffer; ext: st
   return { buf: clean, ext: sub === 'jpeg' ? 'jpg' : sub };
 }
 
+/**
+ * 받으면 안 되는 사진인지 본다.
+ * 1) 운영자가 신고를 처리하며 막아 둔 사진과 똑같은 파일인지 (지문 비교 — 조금이라도 고친 사진은 걸러내지 못한다)
+ * 2) 바깥 검사 서비스를 이어 두었으면 거기에도 물어본다
+ */
+async function screen(buf: Buffer): Promise<void> {
+  const refuse = async () => {
+    await db.tally.add('blocked').catch(() => undefined);
+    throw new AppError('운영 기준에 따라 올릴 수 없는 사진이에요', 'blocked_file');
+  };
+  if (await db.blockedFiles.has(crypto.createHash('sha256').update(buf).digest('hex'))) await refuse();
+  if (!SCAN_URL) return;
+  let verdict: { block?: boolean } | null = null;
+  try {
+    const res = await fetch(SCAN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', ...(SCAN_TOKEN ? { Authorization: `Bearer ${SCAN_TOKEN}` } : {}) },
+      body: new Uint8Array(buf),
+      signal: AbortSignal.timeout(4000),
+    });
+    verdict = res.ok ? ((await res.json()) as { block?: boolean }) : null;
+  } catch {
+    verdict = null;
+  }
+  if (verdict ? verdict.block === true : SCAN_FAIL === 'block') await refuse();
+}
+
 /** 짐작할 수 없는 이름. 대화 사진과 음성은 여기에 더해 볼 수 있는 사람인지도 가린다 (http.ts) */
 const secretName = () => crypto.randomBytes(18).toString('base64url');
 
-export function saveAvatar(uid: string, dataUrl: string): Promise<string> {
+export async function saveAvatar(uid: string, dataUrl: string): Promise<string> {
   const { buf, ext } = decodeImage(dataUrl, 400_000);
+  await screen(buf);
   return storage.save(`${uid}-${Date.now().toString(36)}.${ext}`, buf);
 }
 
 export async function saveChatPhoto(dataUrl: unknown): Promise<string> {
   const { buf, ext } = decodeImage(dataUrl, PHOTO_MAX_BYTES);
+  await screen(buf);
   return storage.save(`chat/${secretName()}.${ext}`, buf);
 }
 

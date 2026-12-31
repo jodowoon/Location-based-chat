@@ -185,3 +185,12 @@ export const TWA_SHA256 = (process.env.TWA_SHA256 ?? '').split(',').map((s) => s
 export const TRANSLATE_PROVIDER = process.env.NODE_ENV !== 'test' && process.env.TRANSLATE_PROVIDER === 'test' ? '' : (process.env.TRANSLATE_PROVIDER ?? '');
 export const TRANSLATE_KEY = process.env.TRANSLATE_KEY ?? '';
 export const TRANSLATE_URL = process.env.TRANSLATE_URL ?? '';
+
+/** 내 위치가 누구에게 보였는지 모아 둔 것을 DB 에 적는 사이 */
+export const LOC_VIEW_FLUSH_MS = num(process.env.LOC_VIEW_FLUSH_MS, 30_000);
+
+/** 올라오는 사진을 바깥 검사 서비스에 보내 본다 (불법 촬영물 표준 필터 등을 붙이는 자리). 비워 두면 서버의 차단 목록만 본다 */
+export const SCAN_URL = process.env.SCAN_URL ?? '';
+export const SCAN_TOKEN = process.env.SCAN_TOKEN ?? '';
+/** 검사 서비스가 답하지 않을 때: 'block' 이면 사진을 받지 않고, 아니면 받는다 */
+export const SCAN_FAIL = process.env.SCAN_FAIL === 'block' ? 'block' : 'pass';

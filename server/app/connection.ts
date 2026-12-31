@@ -1,4 +1,5 @@
 // 연결 하나의 처음과 끝: 누구인지 확인하고, 첫 화면에 필요한 것을 주고, 끊기면 뒤처리를 한다.
+import * as auth from '../auth';
 import { CALL_RELAY_ONLY, MAP_TILES, MAX_SOCKETS_PER_USER, TTL_MS, WORKER_SLOT } from '../config';
 import * as db from '../db';
 import * as presence from '../presence';
@@ -15,6 +16,7 @@ import * as friends from './features/friends';
 import * as groups from './features/groups';
 import * as profile from './features/profile';
 import * as rooms from './features/rooms';
+import { inMaintenance, service } from './service';
 
 /** 약관 동의 전에는 내 정보만 준다 */
 async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
@@ -33,6 +35,7 @@ async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
     pushKey: push.publicKey,
     mapTiles: MAP_TILES,
     translate: translate.enabled,
+    service: service(),
     ringing: null,
   };
   if (gated) return base;
@@ -65,12 +68,20 @@ io.use(async (socket, next) => {
     const { me, sessionId, suspended, pinAt, since } = session;
     if (suspended) {
       const err = new Error('suspended') as Error & { data?: unknown };
-      err.data = { suspended };
+      err.data = { suspended: { ...suspended, appealTicket: auth.appealTicket(me.id) } };
+      return next(err);
+    }
+    if (inMaintenance() && !me.isAdmin) {
+      const err = new Error('maintenance') as Error & { data?: unknown };
+      err.data = { service: service() };
       return next(err);
     }
     if ((await db.online.countOf(me.id)) >= MAX_SOCKETS_PER_USER) return next(new Error('too_many'));
     Object.assign(socket.data, {
       uid: me.id,
+      admin: me.isAdmin,
+      minor: me.minor,
+      guarded: me.guarded,
       name: me.nickname,
       sessionId,
       gated: me.needsConsent || me.needsBirthDate,
@@ -114,6 +125,9 @@ io.on('connection', (socket: S) => {
     const me = (await db.getMe(uid))!;
     requireAgreement(d.agree);
     await db.recordConsent(uid, me.needsBirthDate ? requireBirthDate(d.birthDate) : null);
+    // 생년월일을 이제 받았다면 청소년 구분도 이때 정해진다
+    const minor = await db.minorOf(uid);
+    for (const s of await io.in(userRoom(uid)).fetchSockets()) s.data.minor = minor;
     // 같은 계정의 다른 기기도 함께 풀어 준다
     io.in(userRoom(uid)).emit('consent:done', {});
     io.serverSideEmit('ungate', uid);

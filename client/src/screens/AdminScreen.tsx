@@ -4,7 +4,14 @@ import {
   FOREVER,
   PIN_LENGTH,
   REPORT_REASONS,
+  SANCTION_NAMES,
+  SERVICE_NOTICE_MAX,
   type AdminAction,
+  type AdminAppeal,
+  type Sanction,
+  type SanctionAction,
+  type ServiceNotice,
+  type TransparencyMonth,
   type AdminError,
   type AdminLog,
   type AdminPhoto,
@@ -21,13 +28,16 @@ import { PinInput } from '../components/PinSheet';
 import { confirmDialog, openAdmin, openPhoto, openSheet, toast, useStore } from '../store';
 import { callText, fmtDate, fmtDateTime, parseCall } from '../util';
 
-type Tab = 'stats' | 'reports' | 'photos' | 'users' | 'words' | 'errors' | 'logs';
+type Tab = 'stats' | 'reports' | 'appeals' | 'photos' | 'users' | 'words' | 'service' | 'numbers' | 'errors' | 'logs';
 const TABS: [Tab, string][] = [
   ['stats', '현황'],
   ['reports', '신고'],
+  ['appeals', '이의'],
   ['photos', '사진'],
   ['users', '사용자'],
   ['words', '금지어'],
+  ['service', '알림·점검'],
+  ['numbers', '투명성'],
   ['errors', '오류'],
   ['logs', '기록'],
 ];
@@ -37,6 +47,7 @@ const fail = (e: unknown) => toast((e as Error).message, 'error');
 const ACTIONS: [AdminAction, string][] = [
   ['none', '문제없음'],
   ['warn', '경고'],
+  ['suspend1', '1일 정지'],
   ['suspend7', '7일 정지'],
   ['suspend30', '30일 정지'],
   ['ban', '영구 정지'],
@@ -88,7 +99,10 @@ export default function AdminScreen() {
         {TABS.map(([key, label]) => {
           const n = key === 'reports' ? stats?.openReports : key === 'photos' ? stats?.pendingPhotos : key === 'errors' ? stats?.openErrors : 0;
           return (
-            <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''} onClick={() => setTab(key)}>
+            <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'on' : ''} onClick={(e) => {
+              setTab(key);
+              e.currentTarget.scrollIntoView({ inline: 'center', block: 'nearest' });
+            }}>
               {label}
               {!!n && <span className="badge">{n}</span>}
             </button>
@@ -98,6 +112,9 @@ export default function AdminScreen() {
       <div className="admin-body">
         {tab === 'stats' && <Stats stats={stats} />}
         {tab === 'reports' && <Reports onChange={loadStats} />}
+        {tab === 'appeals' && <Appeals />}
+        {tab === 'service' && <Service />}
+        {tab === 'numbers' && <Numbers />}
         {tab === 'photos' && <Photos onChange={loadStats} />}
         {tab === 'users' && <Users />}
         {tab === 'words' && <Words />}
@@ -230,6 +247,8 @@ function Reports({ onChange }: { onChange: () => void }) {
   const [list, setList] = useState<AdminReport[] | null>(null);
   const [detail, setDetail] = useState<AdminReport | null>(null);
   const [note, setNote] = useState('');
+  /** 정해 둔 차례에 따른 다음 조치와, 그동안 받은 조치 */
+  const [next, setNext] = useState<{ step: SanctionAction; history: Sanction[] } | null>(null);
 
   const load = useCallback(() => {
     ask<{ reports: AdminReport[] }>('admin:reports', { open }).then((r) => setList(r.reports), fail);
@@ -238,7 +257,10 @@ function Reports({ onChange }: { onChange: () => void }) {
 
   const show = (id: string) => {
     setNote('');
-    ask<{ report: AdminReport }>('admin:report', { id }).then((r) => setDetail(r.report), fail);
+    ask<{ report: AdminReport; next: SanctionAction; history: Sanction[] }>('admin:report', { id }).then((r) => {
+      setDetail(r.report);
+      setNext({ step: r.next, history: r.history });
+    }, fail);
   };
 
   const resolve = (action: AdminAction) => {
@@ -314,9 +336,33 @@ function Reports({ onChange }: { onChange: () => void }) {
         {detail.status === 'open' ? (
           <>
             <input className="admin-input" value={note} maxLength={200} onChange={(e) => setNote(e.target.value)} placeholder="처리 메모 (선택)" />
+            {next && (
+              <p className="admin-note step-note">
+                정해 둔 차례로는 <b>{SANCTION_NAMES[next.step]}</b>이에요.{' '}
+                {next.history.filter((s) => !s.revoked).length
+                  ? `그동안 받은 조치: ${next.history.filter((s) => !s.revoked).map((s) => `${SANCTION_NAMES[s.action]}(${fmtDate(s.createdAt)})`).join(', ')}`
+                  : '그동안 받은 조치가 없어요.'}
+              </p>
+            )}
+            {detail.evidence?.some((m) => m.kind === 'image' && m.body && m.senderId === detail.targetId) && (
+              <button
+                className="chip ghost block-photo"
+                onClick={() =>
+                  confirmDialog({
+                    title: '이 신고의 사진을 다시 올리지 못하게 막을까요?',
+                    body: '신고당한 사람이 보낸 사진의 지문을 차단 목록에 올려요. 누구든 똑같은 파일은 다시 올릴 수 없어요. 조금이라도 고친 사진은 걸러내지 못해요.',
+                    confirmLabel: '차단 목록에 올리기',
+                    danger: true,
+                    onConfirm: () => ask<{ blocked: number }>('admin:block-evidence', { id: detail.id }).then((r) => toast(`사진 ${r.blocked}장을 막았어요`), fail),
+                  })
+                }
+              >
+                증거 사진 차단
+              </button>
+            )}
             <div className="action-row">
               {ACTIONS.map(([key, label]) => (
-                <button key={key} className={`chip${key === 'none' || key === 'warn' ? ' ghost' : ' danger'}`} onClick={() => resolve(key)}>
+                <button key={key} className={`chip${key === 'none' || key === 'warn' ? ' ghost' : ' danger'}${next?.step === key ? ' due' : ''}`} onClick={() => resolve(key)}>
                   {label}
                 </button>
               ))}
@@ -520,6 +566,221 @@ function Words() {
           </li>
         ))}
       </ul>
+    </>
+  );
+}
+
+/** 이의 제기: 조치를 받은 사람이 다시 봐 달라고 낸 글 */
+function Appeals() {
+  const [open, setOpen] = useState(true);
+  const [list, setList] = useState<AdminAppeal[] | null>(null);
+  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const load = useCallback(() => {
+    ask<{ appeals: AdminAppeal[] }>('admin:appeals', { open }).then((r) => setList(r.appeals), fail);
+  }, [open]);
+  useEffect(load, [load]);
+  const decide = (a: AdminAppeal, accept: boolean) =>
+    confirmDialog({
+      title: accept ? `${a.nickname}님의 조치를 취소할까요?` : '조치를 그대로 둘까요?',
+      body: accept ? '걸려 있던 정지가 풀리고, 이 조치는 다음 단계를 셀 때도 빠져요. 적은 답이 본인에게 전해져요.' : '적은 답이 본인에게 전해져요. 같은 조치에는 다시 이의를 낼 수 없어요.',
+      confirmLabel: accept ? '조치 취소' : '그대로 두기',
+      danger: !accept,
+      onConfirm: () =>
+        ask('admin:appeal', { id: a.id, accept, answer: answers[a.id] ?? '' }).then(() => {
+          toast(accept ? '이의를 받아들였어요' : '조치를 그대로 두었어요');
+          load();
+        }, fail),
+    });
+
+  return (
+    <>
+      <div className="seg" role="tablist">
+        <button className={open ? 'on' : ''} onClick={() => setOpen(true)}>
+          답할 이의
+        </button>
+        <button className={open ? '' : 'on'} onClick={() => setOpen(false)}>
+          답한 이의
+        </button>
+      </div>
+      {!list ? (
+        <p className="admin-empty">불러오는 중이에요</p>
+      ) : list.length === 0 ? (
+        <p className="admin-empty">{open ? '답할 이의 제기가 없어요' : '답한 이의 제기가 없어요'}</p>
+      ) : (
+        <ul className="appeal-list">
+          {list.map((a) => (
+            <li key={a.id}>
+              <h3>
+                {a.nickname} <small>{a.sanction ? `${SANCTION_NAMES[a.sanction.action]} · ${a.sanction.reason}` : '조치 기록 없음'}</small>
+              </h3>
+              <p className="admin-meta">
+                {fmtDateTime(a.createdAt)} · 그동안 받은 조치 {a.history.filter((s) => !s.revoked).length}건
+              </p>
+              <p className="report-text">{a.text}</p>
+              {a.status === 'open' ? (
+                <>
+                  <input
+                    className="admin-input"
+                    value={answers[a.id] ?? ''}
+                    maxLength={300}
+                    onChange={(e) => setAnswers({ ...answers, [a.id]: e.target.value })}
+                    placeholder="본인에게 전할 답 (꼭 적어 주세요)"
+                    aria-label={`${a.nickname}님에게 전할 답`}
+                  />
+                  <div className="action-row">
+                    <button className="chip ghost" disabled={!(answers[a.id] ?? '').trim()} onClick={() => decide(a, false)}>
+                      그대로 두기
+                    </button>
+                    <button className="chip" disabled={!(answers[a.id] ?? '').trim()} onClick={() => decide(a, true)}>
+                      조치 취소
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p className="admin-meta">
+                  {a.status === 'accepted' ? '받아들임' : '받아들이지 않음'} · {a.answer}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/** 모든 사람에게 보이는 알림 띠와 점검 */
+function Service() {
+  const [now, setNow] = useState<ServiceNotice | null | undefined>(undefined);
+  const [text, setText] = useState('');
+  useEffect(() => {
+    ask<{ service: ServiceNotice | null }>('admin:service').then((r) => setNow(r.service), fail);
+  }, []);
+  const put = (body: { text: string | null; maintenance?: boolean }, done: string) =>
+    ask<{ service: ServiceNotice | null }>('admin:service', body).then((r) => {
+      setNow(r.service);
+      setText('');
+      toast(done);
+    }, fail);
+
+  return (
+    <>
+      <p className="admin-note">
+        알림 띠는 모든 사람의 화면 위에 보여요. 점검을 시작하면 운영자가 아닌 사람은 바로 접속이 끊기고, 끝낼 때까지 들어올 수 없어요. 누구나 볼 수 있는
+        상태 주소(/status)에도 같은 내용이 나와요.
+      </p>
+      {now === undefined ? (
+        <p className="admin-empty">불러오는 중이에요</p>
+      ) : now ? (
+        <div className={`service-now${now.maintenance ? ' down' : ''}`}>
+          <b>{now.maintenance ? '점검 중' : '알림 띠가 올라가 있어요'}</b>
+          <p>{now.text}</p>
+          <small>{fmtDateTime(now.at)}부터</small>
+          <button className="chip" onClick={() => put({ text: null }, now.maintenance ? '점검을 끝냈어요' : '알림을 내렸어요')}>
+            {now.maintenance ? '점검 끝내기' : '알림 내리기'}
+          </button>
+        </div>
+      ) : (
+        <p className="admin-empty">올라가 있는 알림이 없어요</p>
+      )}
+      <textarea className="admin-input service-text" rows={2} value={text} maxLength={SERVICE_NOTICE_MAX} onChange={(e) => setText(e.target.value)} placeholder="예: 오늘 밤 11시부터 10분쯤 점검해요" aria-label="알림에 적을 말" />
+      <div className="action-row">
+        <button className="chip ghost" disabled={!text.trim()} onClick={() => put({ text }, '알림을 올렸어요')}>
+          알림 띠 올리기
+        </button>
+        <button
+          className="chip danger"
+          onClick={() =>
+            confirmDialog({
+              title: '점검을 시작할까요?',
+              body: '운영자가 아닌 사람은 모두 바로 끊기고, 점검을 끝낼 때까지 들어올 수 없어요.',
+              confirmLabel: '점검 시작',
+              danger: true,
+              onConfirm: () => put({ text, maintenance: true }, '점검을 시작했어요'),
+            })
+          }
+        >
+          점검 시작
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** 달마다 센 숫자. 누구나 보는 투명성 보고(/transparency)와 같은 것 */
+function Numbers() {
+  const [data, setData] = useState<{ months: TransparencyMonth[]; blockedFiles: number; agency: { id: number; agency: string; basis: string; scope: string; result: string; created_at: number }[] } | null>(null);
+  useEffect(() => {
+    ask<NonNullable<typeof data>>('admin:transparency').then(setData, fail);
+  }, []);
+  if (!data) return <p className="admin-empty">불러오는 중이에요</p>;
+  const sum = (o: object) => Object.values(o).reduce((a: number, b) => a + Number(b), 0);
+  return (
+    <>
+      <p className="admin-note">
+        이 숫자는 <a href="/transparency" target="_blank" rel="noreferrer">투명성 보고</a>로 누구에게나 공개돼요. 차단 목록에 올린 사진은 {data.blockedFiles}장이에요. 기관의 자료 요청은
+        서버에서 <code>npm run admin -- agency</code> 로 적어요.
+      </p>
+      {data.months.length === 0 ? (
+        <p className="admin-empty">아직 센 숫자가 없어요</p>
+      ) : (
+        <div className="admin-scroll">
+          <table className="admin-table">
+            <thead>
+              <tr>
+                <th>달</th>
+                <th>신고</th>
+                <th>경고</th>
+                <th>정지</th>
+                <th>이의</th>
+                <th>받아들임</th>
+                <th>막은 사진</th>
+                <th>기관 요청</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.months.map((m) => (
+                <tr key={m.month}>
+                  <td>{m.month}</td>
+                  <td>{m.reports}</td>
+                  <td>{m.actions.warn ?? 0}</td>
+                  <td>{sum(m.actions) - (m.actions.warn ?? 0)}</td>
+                  <td>{m.appeals}</td>
+                  <td>{m.appealsAccepted}</td>
+                  <td>{m.blockedUploads}</td>
+                  <td>
+                    {m.agencyRequests}
+                    {m.agencyRequests ? ` (제공 ${m.agencyProvided})` : ''}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data.agency.length > 0 && (
+        <>
+          <h4>기관의 자료 요청</h4>
+          <ul className="rows">
+            {data.agency.map((r) => (
+              <li key={r.id} className="row">
+                <span className="row-main">
+                  <b>
+                    {r.agency} <span className="tag">{r.result === 'provided' ? '제공' : '거절'}</span>
+                  </b>
+                  <span className="row-preview">
+                    {r.basis}
+                    {r.scope ? ` · ${r.scope}` : ''}
+                  </span>
+                </span>
+                <span className="row-side">
+                  <time>{fmtDate(r.created_at)}</time>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </>
   );
 }

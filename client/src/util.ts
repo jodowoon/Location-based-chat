@@ -113,6 +113,7 @@ export function previewOf(m: Pick<Message, 'kind' | 'body'>, mine: boolean): str
   if (m.kind === 'voice') return '음성 메시지';
   if (m.kind === 'deleted') return '삭제된 메시지예요';
   if (m.kind === 'poll') return `투표: ${parsePoll(m.body)?.q ?? ''}`;
+  if (m.kind === 'secret') return '비밀 메시지';
   if (m.kind === 'call') {
     const c = parseCall(m.body);
     return c ? callText(c, mine) : '통화';

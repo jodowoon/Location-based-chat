@@ -3,6 +3,7 @@
 //
 // SQL 은 SQLite 문법으로 쓴다. PostgreSQL 에는 자료형만 바꿔서(toPostgres) 적용하고, 그것으로 안 되는 것만 postgres 에 따로 적는다.
 import * as keys from '../keys';
+import { adultFrom } from '../../shared/types';
 import type { Conn, Driver } from './driver';
 
 export interface Migration {
@@ -448,9 +449,129 @@ CREATE TABLE poll_votes (
 ) WITHOUT ROWID;
 `,
   },
+  {
+    id: 8,
+    name: '인증 앱, 패스키, 위치 제공 내역, 주의 표시, 비밀 메시지 열쇠',
+    sql: `
+-- 인증 앱의 비밀값(잠가서 둔다)과 마지막으로 쓴 시간 칸
+ALTER TABLE users ADD COLUMN totp_secret TEXT;
+ALTER TABLE users ADD COLUMN totp_step INTEGER NOT NULL DEFAULT 0;
+-- 여러 사람에게 신고를 받아 '주의' 표시가 붙어 있는 기한
+ALTER TABLE users ADD COLUMN caution_until INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE passkeys (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  rp_id TEXT NOT NULL,
+  alg INTEGER NOT NULL,
+  public_key TEXT NOT NULL,
+  counter INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX passkeys_user ON passkeys(user_id);
+
+-- 내 위치(지도의 내 핀)가 누구에게 보였는지. 하루에 한 사람당 한 줄
+CREATE TABLE loc_views (
+  owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  viewer_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day INTEGER NOT NULL,
+  first_at INTEGER NOT NULL,
+  PRIMARY KEY (owner_id, day, viewer_id)
+) WITHOUT ROWID;
+
+-- 비밀 메시지: 기기마다 가진 공개 열쇠. 개인 열쇠는 기기 밖으로 나오지 않는다
+CREATE TABLE e2e_keys (
+  session_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  pub TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX e2e_keys_user ON e2e_keys(user_id);
+`,
+  },
+  {
+    id: 9,
+    name: '청소년 보호, 제재 단계와 이의 제기, 서비스 공지, 차단한 사진, 투명성 집계',
+    sql: `
+-- 청소년 보호법의 기준(만 19세가 되는 해의 1월 1일)으로 성인이 되는 때. 생년월일은 잠겨 있어 따로 둔다. 태어난 해만 드러난다
+ALTER TABLE users ADD COLUMN adult_from INTEGER;
+-- 보호자의 요청으로 건 제한: 위치는 친구에게만, 낯선 사람과 새 대화를 열 수 없다
+ALTER TABLE users ADD COLUMN guarded INTEGER NOT NULL DEFAULT 0;
+-- 청소년이 연 동네 대화방은 청소년끼리만, 성인이 연 방은 성인끼리만
+ALTER TABLE rooms ADD COLUMN minor INTEGER NOT NULL DEFAULT 0;
+-- 받은 조치의 기록. 다음 단계를 정하고, 이의 제기와 투명성 보고의 바탕이 된다
+CREATE TABLE sanctions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  phone_hash TEXT,
+  action TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  report_id TEXT,
+  admin_id TEXT NOT NULL,
+  until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE INDEX sanctions_user ON sanctions(user_id, created_at);
+CREATE INDEX sanctions_phone ON sanctions(phone_hash, created_at) WHERE phone_hash IS NOT NULL;
+CREATE TABLE appeals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  sanction_id INTEGER,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  answer TEXT,
+  admin_id TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER
+);
+CREATE INDEX appeals_user ON appeals(user_id, created_at);
+CREATE INDEX appeals_open ON appeals(status, created_at);
+-- 서비스 전체에 걸리는 설정 (알림 띠, 점검)
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- 다시 올라오지 못하게 막은 사진. 사진 자체가 아니라 지문(SHA-256)만 둔다
+CREATE TABLE blocked_files (
+  hash TEXT PRIMARY KEY,
+  note TEXT NOT NULL DEFAULT '',
+  admin_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- 달마다 센 숫자. 신고와 조치의 원래 기록은 기한이 지나면 지워지므로 숫자만 따로 남긴다
+CREATE TABLE tally (
+  month TEXT NOT NULL,
+  key TEXT NOT NULL,
+  n INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (month, key)
+) WITHOUT ROWID;
+-- 수사기관 등이 자료를 요청한 기록
+CREATE TABLE agency_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agency TEXT NOT NULL,
+  basis TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+`,
+    after: fillAdultFrom,
+  },
 ];
 
 /** 이미 적혀 있던 대화와 개인정보를 잠근다. 여기서 쓰는 자리 이름(aad)은 db.ts 와 같아야 한다 */
+async function fillAdultFrom(c: Conn): Promise<void> {
+  for (const r of await c.all<{ id: string; birth_date: string }>('SELECT id, birth_date FROM users WHERE birth_date IS NOT NULL')) {
+    const birth = keys.open(r.birth_date, `birth:${r.id}`);
+    const at = birth && adultFrom(birth);
+    if (at) await c.run('UPDATE users SET adult_from = $1 WHERE id = $2', at, r.id);
+  }
+}
+
 async function lockExisting(c: Conn): Promise<void> {
   for (const r of await c.all<{ id: number; room_id: string; sender_id: string; kind: string; body: string }>('SELECT id, room_id, sender_id, kind, body FROM messages')) {
     const file = r.kind === 'image' || r.kind === 'voice' ? keys.hmac('file', r.body) : null;

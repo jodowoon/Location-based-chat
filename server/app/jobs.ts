@@ -39,6 +39,11 @@ async function housekeeping() {
   await db.sessions.purge();
   await db.phoneBans.purge();
   await db.locLog.purge(Date.now() - LOCATION_LOG_KEEP_MS);
+  await db.locViews.purge(Date.now() - LOCATION_LOG_KEEP_MS);
+  await db.e2e.purge();
+  // 조치 기록은 다음 단계를 정하는 데 1년 치만 쓰지만, 분쟁에 대비해 3년 둔다. 답을 준 이의 제기는 1년
+  await db.sanctions.purge(Date.now() - 3 * 365 * 86_400_000);
+  await db.appeals.purge(Date.now() - 365 * 86_400_000);
   await db.adminLogs.purge(Date.now() - ADMIN_LOG_KEEP_MS);
   await db.clientErrors.purge(Date.now() - ERROR_KEEP_MS);
   storage.removeAll(await db.reports.purgeOld(Date.now() - REPORT_KEEP_MS));

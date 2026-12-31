@@ -1,0 +1,203 @@
+// 운영: 청소년 보호, 조치 단계와 이의 제기, 서비스 알림과 점검, 사진 차단, 투명성 보고, 백업 점검.
+import crypto from 'node:crypto';
+import { ADMIN_PHONE, JPEG, PNG, base, check, connect, join, joinAdmin, newPhone, post, register, runTool, sleep, talk, tryConnect, until, type Client, type Stage, PG } from './harness';
+
+const HERE = { lat: 37.5665, lng: 126.978 };
+const MINOR_BIRTH = `${new Date().getFullYear() - 16}-05-05`;
+
+async function joinMinor(name: string, phone = newPhone()) {
+  const r = await register(name, phone, MINOR_BIRTH);
+  return connect(r.token, r.me.id);
+}
+const nearby = async (c: Client) => ((await c.ask('people:nearby', HERE)).people ?? []).map((p: any) => p.user.id) as string[];
+const smsLogin = async (phone: string) => {
+  const sent = await post('/api/auth/request', { phone });
+  return post('/api/auth/verify', { phone, code: sent.body.devCode, requestId: sent.body.requestId });
+};
+
+export async function ops(stage: Stage) {
+  const { peek } = stage;
+  const adm = await joinAdmin();
+  const openId = async (targetId: string) => (await adm.ask('admin:reports', {})).reports.find((r: any) => r.targetId === targetId)?.id;
+
+  console.log('청소년 보호');
+  const kidPhone = newPhone();
+  const kid = await joinMinor('청소년가', kidPhone);
+  const kid2 = await joinMinor('청소년나');
+  const grown = await join('어른가');
+  const grown2 = await join('어른나');
+  check('청소년인지는 본인에게만 알려 준다', (kid.init.me as any).minor === true && (grown.init.me as any).minor === false);
+  const row = await peek.get<{ adult_from: number }>('SELECT adult_from FROM users WHERE id = $1', kid.id);
+  check('성인이 되는 때는 해 단위로만 적어 둔다 (생일이 드러나지 않게)', Number(row!.adult_from) === Date.UTC(new Date().getFullYear() + 3, 0, 1) - 9 * 3600_000, row);
+  for (const c of [kid, kid2, grown, grown2]) c.socket.emit('loc:update', HERE);
+  await sleep(600);
+  const seenByGrown = await nearby(grown);
+  const seenByKid = await nearby(kid);
+  check('성인의 주변에 청소년이 나오지 않는다', seenByGrown.includes(grown2.id) && !seenByGrown.includes(kid.id) && !seenByGrown.includes(kid2.id), seenByGrown);
+  check('청소년의 주변에 성인이 나오지 않는다', seenByKid.includes(kid2.id) && !seenByKid.includes(grown.id), seenByKid);
+  grown.socket.emit('map:view', { s: 37.55, w: 126.96, n: 37.58, e: 127.0, zoom: 15 });
+  const delta = await until(grown, 'map:delta', (d) => d.up?.some((u: any) => u.id === grown2.id));
+  check('지도에도 나오지 않는다', !!delta && !grown.seen('map:delta').some((d) => d.up?.some((u: any) => u.id === kid.id)));
+  const pub = (await kid2.ask('user:get', { id: kid.id })).user;
+  check('다른 사람에게 가는 프로필에는 나이 구분이 실리지 않는다', !!pub && !('minor' in pub) && !('guarded' in pub) && !JSON.stringify(delta).includes('minor'));
+  const no1 = await grown.ask('room:open', { peerId: kid.id });
+  const no2 = await kid.ask('room:open', { peerId: grown.id });
+  check('성인과 청소년은 서로 대화를 열 수 없다', no1.ok === false && no2.ok === false && no1.error === '대화할 수 없는 상대예요', [no1, no2]);
+  const kids = await talk(kid, kid2);
+  check('청소년끼리는 대화할 수 있다', typeof kids === 'string');
+  const adultRoom = (await grown.ask('group:create', { title: '어른들 방', ...HERE })).room.id;
+  const kidRoom = (await kid.ask('group:create', { title: '우리 학교 방', ...HERE })).room.id;
+  const kidList = (await kid2.ask('group:nearby', HERE)).groups.map((g: any) => g.id);
+  const grownList = (await grown2.ask('group:nearby', HERE)).groups.map((g: any) => g.id);
+  check('동네 대화방도 나뉜다', kidList.includes(kidRoom) && !kidList.includes(adultRoom) && grownList.includes(adultRoom) && !grownList.includes(kidRoom), [kidList, grownList]);
+  check('주소를 알아도 다른 쪽 방에는 들어갈 수 없다', (await kid2.ask('group:join', { roomId: adultRoom, ...HERE })).ok === false && (await grown2.ask('group:join', { roomId: kidRoom, ...HERE })).ok === false);
+  check('같은 쪽 방에는 들어갈 수 있다', !!(await kid2.ask('group:join', { roomId: kidRoom, ...HERE })).room);
+  const pubKey = () => crypto.createECDH('prime256v1').generateKeys().toString('base64url');
+  const k1 = pubKey();
+  const sid1 = (await kid.ask('e2e:register', { pub: k1 })).sessionId;
+  const sid2 = (await kid2.ask('e2e:register', { pub: pubKey() })).sessionId;
+  const rnd = (n: number) => crypto.randomBytes(n).toString('base64url');
+  const envelope = JSON.stringify({ v: 1, sid: sid1, spk: k1, epk: pubKey(), iv: rnd(12), ct: rnd(40), to: { [sid1]: rnd(40), [sid2]: rnd(40) } });
+  check('청소년은 비밀 메시지를 쓸 수 없다 (신고를 받아도 확인할 길이 없어서)', (await kid.ask('msg:send', { roomId: kids, kind: 'secret', body: envelope })).code === 'e2e_off');
+
+  const guard = await runTool(stage, 'admin.ts', ['guard', kidPhone, 'on']);
+  check('보호자의 요청으로 제한을 건다', guard.code === 0, guard.out);
+  kid.socket.close();
+  const kidAgain = await connect(kid.token, kid.id);
+  check('제한이 걸린 것을 본인이 알 수 있다', (kidAgain.init.me as any).guarded === true && kidAgain.init.me.visibility !== 'all', kidAgain.init.me.visibility);
+  check('위치를 모두에게 공개로 바꿀 수 없다', (await kidAgain.ask('profile:update', { visibility: 'all' })).ok === false);
+  const kid3 = await joinMinor('청소년다');
+  check('친구가 아닌 사람과 새 대화를 열 수 없다', (await kidAgain.ask('room:open', { peerId: kid3.id })).ok === false && (await kid3.ask('room:open', { peerId: kid.id })).ok === false);
+  check('이미 나누던 대화는 이어 갈 수 있다', !!(await kidAgain.ask('msg:send', { roomId: kids, body: '안녕' })).message);
+  await runTool(stage, 'admin.ts', ['guard', kidPhone, 'off']);
+
+  console.log('조치 단계와 신고 결과 알림');
+  const badPhone = newPhone();
+  const badAcc = await register('말썽', badPhone);
+  const bad = await connect(badAcc.token, badAcc.me.id);
+  const [r1, r2, r3] = [await join('신고가'), await join('신고나'), await join('신고다')];
+  await r1.ask('report', { userId: bad.id, reason: 'scam', detail: '돈을 달라고 해요' });
+  const first = await adm.ask('admin:report', { id: await openId(bad.id) });
+  check('처음이면 경고부터라고 알려 준다', first.next === 'warn' && Array.isArray(first.history) && first.history.length === 0, first.next);
+  const done1 = await adm.ask('admin:resolve', { id: first.report.id, action: 'step' });
+  check('차례대로 조치하면 경고가 나간다', done1.action === 'warn' && !!(await until(bad, 'notice', (d) => d.text.includes('경고'))), done1);
+  check('신고한 사람에게 결과를 알린다', !!(await until(r1, 'notice', (d) => d.text.includes('조치했어요'))));
+  check('누구에게 어떤 조치를 했는지는 알리지 않는다', !r1.seen('notice').some((d) => /경고|정지|말썽/.test(d.text)));
+  r2.socket.close();
+  const r2b = async () => connect(r2.token, r2.id);
+  const r2c = await r2b();
+  await r2c.ask('report', { userId: bad.id, reason: 'abuse' });
+  r2c.socket.close();
+  const second = await adm.ask('admin:report', { id: await openId(bad.id) });
+  check('두 번째는 1일 정지 차례다', second.next === 'suspend1' && second.history.length === 1 && second.history[0].action === 'warn', second.next);
+  const done2 = await adm.ask('admin:resolve', { id: second.report.id, action: 'step' });
+  const out = await until(bad, 'suspended', () => true);
+  check('1일 정지가 걸린다', done2.action === 'suspend1' && !!out && out.until - Date.now() > 23 * 3_600_000 && out.until - Date.now() < 25 * 3_600_000, done2);
+  const r2d = await r2b();
+  check('접속해 있지 않던 신고자는 다음에 들어올 때 결과를 본다', !!(await until(r2d, 'notice', (d) => d.text.includes('조치했어요'))));
+  await r3.ask('report', { userId: grown.id, reason: 'etc' });
+  await adm.ask('admin:resolve', { id: await openId(grown.id), action: 'none' });
+  check('문제없다고 본 신고도 살펴봤다고 알린다', !!(await until(r3, 'notice', (d) => d.text.includes('보기 어려웠어요'))));
+
+  console.log('이의 제기');
+  const refused = await smsLogin(badPhone);
+  const ticket = refused.body.suspended?.appealTicket;
+  check('정지된 사람은 들어올 수 없고, 이의를 낼 표를 받는다', refused.status === 403 && typeof ticket === 'string' && !refused.body.token, refused.body);
+  check('표 없이는 낼 수 없다', (await post('/api/appeal', { text: '억울합니다. 다시 봐 주세요.' })).status === 401 && (await post('/api/appeal', { ticket: `${grown.id}.${Date.now() + 99999}.${'0'.repeat(64)}`, text: '억울합니다. 다시 봐 주세요.' })).status === 401);
+  check('정지되지 않은 사람은 낼 것이 없다', (await post('/api/appeal', { text: '저는 잘못이 없어요. 다시 봐 주세요.' }, { Cookie: `gyeot=${grown.token}`, Authorization: `Bearer ${grown.token}` })).status >= 400);
+  check('너무 짧은 글은 받지 않는다', (await post('/api/appeal', { ticket, text: '억울' })).status === 400);
+  const sent = await post('/api/appeal', { ticket, text: '욕을 한 적이 없습니다. 상대가 먼저 시비를 걸었어요.' });
+  check('이의를 낸다', sent.status === 200 && sent.body.appeal?.status === 'open' && sent.body.sanction?.action === 'suspend1', sent.body);
+  check('같은 조치에 두 번 낼 수 없다', (await post('/api/appeal', { ticket, text: '한 번 더 적습니다. 다시 봐 주세요.' })).body.code === 'already');
+  const stored = await peek.get<{ body: string }>('SELECT body FROM appeals WHERE user_id = $1', bad.id);
+  check('이의 글은 잠겨서 저장된다', !!stored && !stored.body.includes('시비'));
+  check('운영자가 아니면 이의 목록을 볼 수 없다', (await r1.ask('admin:appeals', {})).ok === false);
+  const list = (await adm.ask('admin:appeals', {})).appeals;
+  check('운영자는 글과 그동안의 조치를 함께 본다', list.length === 1 && list[0].text.includes('시비') && list[0].sanction?.action === 'suspend1' && list[0].history.length === 2, list);
+  check('답 없이 처리할 수 없다', (await adm.ask('admin:appeal', { id: list[0].id, accept: true, answer: '' })).ok === false);
+  await adm.ask('admin:appeal', { id: list[0].id, accept: true, answer: '대화를 다시 확인했어요.' });
+  check('받아들이면 정지가 풀린다', (await tryConnect(bad.token)) === null);
+  const back = await connect(bad.token, bad.id);
+  check('결과와 운영자의 답을 본다', !!(await until(back, 'notice', (d) => d.text.includes('받아들여') && d.text.includes('다시 확인했어요'))));
+  check('표로도 결과를 볼 수 있다', (await post('/api/appeal/status', { ticket })).body.appeal?.status === 'accepted');
+  await r3.ask('report', { userId: bad.id, reason: 'abuse' });
+  const third = await adm.ask('admin:report', { id: await openId(bad.id) });
+  check('취소된 조치는 다음 단계를 셀 때 빠진다', third.next === 'suspend1' && third.history.some((s: any) => s.revoked), third.next);
+  await adm.ask('admin:resolve', { id: third.report.id, action: 'step' });
+  const ticket2 = (await smsLogin(badPhone)).body.suspended?.appealTicket;
+  const again = await post('/api/appeal', { ticket: ticket2, text: '이번에도 제 잘못이 아닙니다. 확인해 주세요.' });
+  check('새 조치에는 다시 낼 수 있다', again.body.appeal?.status === 'open', again.body);
+  const list2 = (await adm.ask('admin:appeals', {})).appeals;
+  await adm.ask('admin:appeal', { id: list2[0].id, accept: false, answer: '증거가 분명해요.' });
+  const kept = await post('/api/appeal/status', { ticket: ticket2 });
+  check('받아들이지 않으면 정지가 그대로다', kept.body.appeal?.status === 'rejected' && kept.body.appeal.answer === '증거가 분명해요.' && !!kept.body.suspended && (await tryConnect(bad.token))?.message === 'suspended', kept.body);
+  check('운영자가 한 일이 기록에 남는다', (await adm.ask('admin:logs', {})).logs.filter((l: any) => /이의|신고 처리: 1일/.test(l.action)).length >= 4);
+
+  console.log('서비스 알림과 점검');
+  const watcher = await join('보는이');
+  const up = await adm.ask('admin:service', { text: '오늘 밤 11시에 10분쯤 점검해요' });
+  check('알림 띠를 올린다', up.service?.text.includes('점검') && up.service.maintenance === false, up);
+  check('접속해 있는 사람에게 바로 보인다', !!(await until(watcher, 'service', (d) => d?.text?.includes('점검'))));
+  const late = await join('늦게온이');
+  check('나중에 들어온 사람에게도 보인다', (late.init as any).service?.text.includes('점검'));
+  const st1 = await (await fetch(`${base()}/status`)).json();
+  check('상태 주소에서 누구나 볼 수 있다', st1.state === 'up' && st1.ok === true && st1.notice?.text.includes('점검'), st1);
+  check('운영자가 아니면 바꿀 수 없다', (await watcher.ask('admin:service', { text: '장난' })).ok === false);
+  await adm.ask('admin:service', { text: '서버를 옮기고 있어요', maintenance: true });
+  await sleep(700);
+  check('점검을 시작하면 접속해 있던 사람은 끊긴다', watcher.socket.disconnected && adm.socket.connected);
+  const shut = await tryConnect(watcher.token);
+  check('점검 중에는 들어올 수 없고 이유를 듣는다', shut?.message === 'maintenance' && shut.data?.service?.text.includes('옮기고'), shut?.data);
+  const loginShut = await smsLogin(newPhone());
+  const st2 = await (await fetch(`${base()}/status`)).json();
+  check('상태 주소가 점검 중이라고 답한다', st2.state === 'maintenance' && st2.ok === false, st2);
+  check('운영자는 점검 중에도 들어온다', (await tryConnect(adm.token)) === null);
+  const adminLogin = await smsLogin(ADMIN_PHONE);
+  check('점검 중에는 운영자만 로그인을 이어 갈 수 있다', !!adminLogin.body.pinTicket && loginShut.status !== 500, [adminLogin.status, loginShut.status]);
+  await adm.ask('admin:service', { text: null });
+  await sleep(600); // 서버가 여러 대면 다른 서버에 전해질 틈
+  check('알림을 내리면 다시 들어올 수 있다', (await tryConnect(watcher.token)) === null && (await (await fetch(`${base()}/status`)).json()).notice === null);
+
+  console.log('사진 차단');
+  const [poster, victim] = [await join('올린이'), await join('받은이')];
+  const room = await talk(poster, victim);
+  const photo = await poster.ask('msg:send', { roomId: room, kind: 'image', data: JPEG });
+  check('시험 준비: 사진을 보낸다', photo.message?.kind === 'image', photo);
+  await victim.ask('report', { userId: poster.id, reason: 'illegal', detail: '동의 없이 찍은 사진이에요' });
+  const rid = await openId(poster.id);
+  check('신고 사유에 불법 촬영물이 있다', (await adm.ask('admin:report', { id: rid })).report.reason === 'illegal');
+  check('운영자가 아니면 막을 수 없다', (await victim.ask('admin:block-evidence', { id: rid })).ok === false);
+  const blocked = await adm.ask('admin:block-evidence', { id: rid });
+  check('신고된 사진을 차단 목록에 올린다', blocked.blocked === 1, blocked);
+  const kept2 = await peek.get<{ hash: string }>('SELECT hash FROM blocked_files');
+  check('사진이 아니라 지문만 남긴다', /^[0-9a-f]{64}$/.test(kept2?.hash ?? ''));
+  const re = await poster.ask('msg:send', { roomId: room, kind: 'image', data: JPEG });
+  check('같은 사진은 다시 올릴 수 없다', re.code === 'blocked_file', re);
+  const other = await join('다른이');
+  const room2 = await talk(other, victim);
+  check('다른 사람이 올려도 막힌다', (await other.ask('msg:send', { roomId: room2, kind: 'image', data: JPEG })).code === 'blocked_file');
+  check('프로필 사진으로도 쓸 수 없다', (await other.ask('profile:update', { avatar: JPEG })).code === 'blocked_file');
+  check('다른 사진은 그대로 보낼 수 있다', (await other.ask('msg:send', { roomId: room2, kind: 'image', data: PNG })).message?.kind === 'image');
+  check('신고가 없는 신고에는 막을 것이 없다고 답한다', (await adm.ask('admin:block-evidence', { id: 'none' })).ok === false);
+
+  console.log('투명성 보고');
+  const ag = await runTool(stage, 'admin.ts', ['agency', '서울중앙지방법원', '압수수색영장', '제공', '가입 정보']);
+  const ag2 = await runTool(stage, 'admin.ts', ['agency', '○○경찰서', '공문(영장 없음)', '거절']);
+  check('기관의 자료 요청을 기록한다', ag.code === 0 && ag2.code === 0, ag.out + ag2.out);
+  const tr = (await (await fetch(`${base()}/transparency?format=json`)).json()).months?.[0];
+  check('이번 달 신고와 조치가 세어진다', tr?.reports === 5 && tr.byReason.illegal === 1 && tr.actions.warn === 1 && tr.actions.suspend1 === 2, tr);
+  check('이의 제기와 받아들인 수가 세어진다', tr?.appeals === 2 && tr.appealsAccepted === 1, tr);
+  check('막은 사진과 기관 요청이 세어진다', tr?.blockedUploads === 3 && tr.agencyRequests === 2 && tr.agencyProvided === 1, tr);
+  const page = await fetch(`${base()}/transparency`);
+  const html = await page.text();
+  check('누구나 볼 수 있는 쪽으로 공개한다', page.status === 200 && html.includes('투명성 보고') && html.includes('받은 신고'));
+  check('보고에는 숫자만 있고 사람이 없다', !html.includes('말썽') && !html.includes('올린이') && !JSON.stringify(tr).includes(bad.id));
+  check('운영자 화면에서도 같은 숫자를 본다', (await adm.ask('admin:transparency', {})).months?.[0]?.reports === 5);
+
+  console.log('백업 점검');
+  const made = await runTool(stage, 'backup.ts');
+  const verified = await runTool(stage, 'backup.ts', ['verify']);
+  check('백업이 쓸 만한지 확인한다', made.code === 0 && verified.code === 0 && verified.out.includes('쓸 만합니다') && (PG || verified.out.includes('열쇠로 풀립니다')), verified.out);
+
+  for (const c of [adm, kidAgain, kid2, kid3, grown, grown2, r1, r2d, r3, back, late, poster, victim, other]) c.socket.close();
+}

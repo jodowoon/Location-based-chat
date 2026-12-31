@@ -1,5 +1,8 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { MENTION_MAX, MESSAGE_MAX, TRANSLATE_LANGS, parsePoll, type GroupMember, type ReplyRef } from '../../../shared/types';
+import { MENTION_MAX, MESSAGE_MAX, TRANSLATE_LANGS, parsePoll, type E2eKey, type GroupMember, type ReplyRef } from '../../../shared/types';
+import { RISK_TEXT, riskOf } from '../../../shared/risk';
+import * as e2e from '../e2e';
+import Secret from '../components/Secret';
 import {
   acceptFriend,
   blockUser,
@@ -11,6 +14,7 @@ import {
   requestFriend,
   sendMessage,
   sendPhoto,
+  sendSecret,
   sendVoice,
   setNotice,
   translateMessage,
@@ -35,7 +39,7 @@ import { getLang } from '../lang';
 import { closeRoomAlerts } from '../push';
 import { ask, loadAll, loadOlder, send } from '../socket';
 import { closeRoom, confirmDialog, dropUnsent, friendStateOf, openPhoto, openProfile, openReport, openSheet, patchRoom, serverNow, toast, useStore, type AnyMessage } from '../store';
-import { callText, emojiOnly, faceOf, fmtDay, fmtTime, nameOf, parseCall, previewOf, richParts } from '../util';
+import { callText, copyText, emojiOnly, faceOf, fmtDay, fmtTime, nameOf, parseCall, previewOf, richParts } from '../util';
 
 const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
 
@@ -82,6 +86,14 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
   const [recording, setRecording] = useState(false);
   const [forward, setForward] = useState<AnyMessage | null>(null);
   const [pollOpen, setPollOpen] = useState(false);
+  /** 비밀 메시지로 쓰는 중이면 받는 기기들 */
+  const [secret, setSecret] = useState<E2eKey[] | null>(null);
+  const [safety, setSafety] = useState<string | null>(null);
+  /** 조심하라는 안내를 닫은 메시지 */
+  const [riskSeen, setRiskSeen] = useState(0);
+  /** 이 기기에서 푼, 상대가 보낸 비밀 메시지. 조심 안내는 서버가 아니라 여기서 보므로 비밀 메시지에도 뜬다 */
+  const [plain, setPlain] = useState<Record<number, string>>({});
+  const onPlain = useRef((id: number, text: string) => setPlain((p) => (p[id] === text ? p : { ...p, [id]: text }))).current;
   const [translated, setTranslated] = useState<Translated>({});
   // 대화 검색
   const [finding, setFinding] = useState(false);
@@ -187,6 +199,16 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
 
   if (!room) return null;
   const peer = room.peer;
+  const risk = (() => {
+    if (!peer || friendState === 'friends') return null;
+    for (const m of (messages ?? []).slice(-12).reverse()) {
+      if (m.senderId !== peer.id || m.id <= riskSeen) continue;
+      const said = m.kind === 'text' ? m.body : m.kind === 'secret' ? plain[m.id] : undefined;
+      const kind = said ? riskOf(said) : null;
+      if (kind) return { id: m.id, kind };
+    }
+    return null;
+  })();
   const title = nameOf(room);
   const owner = group && room.ownerId === meId;
   const notice = room.notice;
@@ -204,12 +226,53 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
     return ref;
   };
 
+  /** 비밀 메시지를 켠다: 두 사람의 기기 열쇠를 받아 오고, 상대 기기가 바뀌었으면 먼저 알린다 */
+  const turnSecret = async () => {
+    if (secret) return setSecret(null);
+    if (!peer) return;
+    if (!e2e.supported) return toast('이 브라우저에서는 비밀 메시지를 쓸 수 없어요', 'error');
+    try {
+      const keys = await e2e.keysOf(roomId);
+      if (!keys.some((k) => k.userId === peer.id)) return toast(`${peer.nickname}님이 앱을 새로 열면 비밀 메시지를 보낼 수 있어요`);
+      const on = () => {
+        e2e.acceptPeer(keys, peer.id);
+        setSecret(keys);
+        inputRef.current?.focus();
+      };
+      if (e2e.peerChanged(keys, peer.id)) {
+        confirmDialog({
+          title: `${peer.nickname}님의 기기가 바뀌었어요`,
+          body: '새 휴대폰으로 바꿨거나 다시 로그인했을 때 생기는 일이에요. 다만 누군가 끼어든 것일 수도 있으니, 걱정되면 대화방 메뉴의 안전 번호를 상대와 맞춰 보세요.',
+          confirmLabel: '계속 보내기',
+          onConfirm: on,
+        });
+      } else on();
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    }
+  };
+  const showSafety = async () => {
+    try {
+      const keys = await e2e.keysOf(roomId);
+      if (!peer || !keys.some((k) => k.userId === peer.id)) return toast('상대가 앱을 새로 열면 안전 번호를 볼 수 있어요');
+      setSafety(await e2e.safetyNumber(keys));
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    }
+  };
+
   const submit = () => {
     const body = text.trim();
     if (!body) return;
     setText('');
     setEmoji(false);
     if (inputRef.current) inputRef.current.style.height = 'auto';
+    if (secret) {
+      // 보내지 못하면 쓴 글을 돌려놓는다
+      void sendSecret(roomId, body, secret, takeReply()).then((ok) => !ok && setText((now) => now || body));
+      inputRef.current?.focus();
+      return;
+    }
     const mentions = [...called.current].filter(([name]) => body.includes(`@${name}`)).map(([, id]) => id).slice(0, MENTION_MAX);
     called.current.clear();
     setCalling(null);
@@ -318,6 +381,7 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
             <b>
               {title}
               {friendState === 'friends' && <span className="tag">친구</span>}
+              {peer?.caution ? <span className="tag warn">주의</span> : peer?.fresh && <span className="tag new">새 계정</span>}
               {room.muted && <IconBellOff size={14} />}
             </b>
             <small>{!connected ? '다시 연결하는 중' : group ? `${room.memberCount}명` : online ? '접속 중' : '지금은 접속해 있지 않아요'}</small>
@@ -397,6 +461,15 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
               </button>
               {peer && (
                 <>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setMenu(false);
+                      void showSafety();
+                    }}
+                  >
+                    비밀 메시지 안전 번호
+                  </button>
                   <button
                     role="menuitem"
                     onClick={() => {
@@ -568,6 +641,7 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
                   tr={translated[m.id]}
                   onPick={setPicked}
                   onLoad={toBottom}
+                  onPlain={onPlain}
                 />
                 {m.state === 'failed' ? (
                   <span className="msg-failed">
@@ -641,6 +715,20 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           </button>
         </div>
       )}
+      {risk && (
+        <div className="risk-bar" role="status">
+          <IconAlert size={18} />
+          <span>{RISK_TEXT[risk.kind]}</span>
+          <button className="icon-btn" aria-label="안내 닫기" onClick={() => setRiskSeen(risk.id)}>
+            <IconClose size={17} />
+          </button>
+        </div>
+      )}
+      {secret && (
+        <p className="secret-bar">
+          <IconLock size={13} /> 비밀 메시지로 보내요. 두 사람의 기기에서만 읽을 수 있고 운영자도 볼 수 없어요.
+        </p>
+      )}
       {recording && <Recorder onDone={() => setRecording(false)} onSend={(data, sec) => sendVoice(roomId, data, sec, takeReply())} />}
       <form
         hidden={recording}
@@ -665,6 +753,11 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
         <button type="button" className="tool" aria-label="사진 보내기" onClick={() => fileRef.current?.click()}>
           <IconImage size={23} />
         </button>
+        {peer && (
+          <button type="button" className={`tool${secret ? ' on' : ''}`} aria-label="비밀 메시지" aria-pressed={!!secret} onClick={() => void turnSecret()}>
+            <IconLock size={21} />
+          </button>
+        )}
         <button type="button" className={`tool${emoji ? ' on' : ''}`} aria-label="이모티콘" aria-expanded={emoji} onClick={() => setEmoji((v) => !v)}>
           <IconSmile size={23} />
         </button>
@@ -673,7 +766,7 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           rows={1}
           value={text}
           maxLength={MESSAGE_MAX}
-          placeholder="메시지 보내기"
+          placeholder={secret ? '비밀 메시지 보내기' : '메시지 보내기'}
           aria-label="메시지"
           enterKeyHint={coarse ? 'enter' : 'send'}
           onChange={(e) => {
@@ -688,7 +781,7 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
             }
           }}
         />
-        {!text.trim() && canRecord() ? (
+        {!text.trim() && canRecord() && !secret ? (
           <button
             type="button"
             className="send mic"
@@ -719,7 +812,27 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           onForward={() => setForward(picked)}
           onTranslate={canTranslate ? () => void translate(picked) : undefined}
           onNotice={owner ? () => void setNotice(roomId, picked.id) : undefined}
+          onCopy={async () => {
+            const plain = meId ? await e2e.open(picked, meId).catch(() => null) : null;
+            toast(plain !== null && (await copyText(plain)) ? '복사했어요' : '복사하지 못했어요');
+          }}
         />
+      )}
+      {safety && (
+        <div className="scrim" onClick={() => setSafety(null)}>
+          <section className="sheet safety-sheet" role="dialog" aria-modal="true" aria-label="안전 번호" onClick={(e) => e.stopPropagation()}>
+            <span className="sheet-grip" />
+            <h2 className="sheet-title">안전 번호</h2>
+            <p className="safety-number">{safety}</p>
+            <p className="sheet-note">
+              {peer?.nickname}님의 화면에도 같은 숫자가 보이면, 두 사람 사이에 끼어든 사람이 없다는 뜻이에요. 만나서 보거나 전화로 불러 맞춰 보세요. 어느 한쪽이
+              기기를 바꾸면 숫자도 바뀌어요.
+            </p>
+            <button className="btn primary wide" onClick={() => setSafety(null)}>
+              확인
+            </button>
+          </section>
+        </div>
       )}
       {forward && <ForwardSheet message={forward} onClose={() => setForward(null)} />}
       {pollOpen && <PollSheet roomId={roomId} onClose={() => setPollOpen(false)} />}
@@ -743,11 +856,12 @@ interface BodyProps {
   tr: Translated[number] | undefined;
   onPick: (m: AnyMessage) => void;
   onLoad: () => void;
+  onPlain: (id: number, text: string) => void;
 }
 
 /** 말풍선 하나. 길게 누르거나(휴대폰) 오른쪽 단추를 누르면(컴퓨터) 메뉴가 나온다 */
 const Body = memo(
-  function Body({ m, mine, meId, from, replyName, replyHidden, find, focused, calls, tr, onPick, onLoad }: BodyProps) {
+  function Body({ m, mine, meId, from, replyName, replyHidden, find, focused, calls, tr, onPick, onLoad, onPlain }: BodyProps) {
     const timer = useRef(0);
     const held = useRef(false);
     const pickable = !m.state && m.kind !== 'deleted';
@@ -800,7 +914,9 @@ const Body = memo(
             <IconForward size={12} /> 전달된 메시지
           </span>
         )}
-        {m.kind === 'poll' ? (
+        {m.kind === 'secret' ? (
+          <Secret m={m} meId={meId} onLoad={onLoad} onPlain={mine ? undefined : onPlain} />
+        ) : m.kind === 'poll' ? (
           <Poll m={m} mine={mine} />
         ) : m.kind === 'image' ? (
           <Photo url={m.body} alt={mine ? '내가 보낸 사진' : `${from}님이 보낸 사진`} onLoad={onLoad} />

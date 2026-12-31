@@ -4,6 +4,7 @@ import { ask } from '../socket';
 import { openSheet, toast, useStore } from '../store';
 import { fmtDateTime } from '../util';
 import Sheet from './Sheet';
+import StrongSecond from './StrongSecond';
 
 /** 숫자만 받는 비밀번호 칸 */
 export function PinInput({ label, value, onChange, autoFocus }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
@@ -54,8 +55,9 @@ export default function PinSheet() {
   };
 
   return (
-    <Sheet label="2단계 비밀번호" onClose={() => openSheet(null)}>
-      <h2 className="sheet-title">2단계 비밀번호</h2>
+    <Sheet label="2단계 인증" className="tall second-sheet" onClose={() => openSheet(null)}>
+      <h2 className="sheet-title">2단계 인증</h2>
+      <div className="sheet-scroll">
       <p className="sheet-note">
         새 기기에서 로그인할 때 문자 인증 다음에 한 번 더 물어요. 누가 내 번호나 문자를 가로채도 들어올 수 없어요. 생일이나 전화번호 뒷자리는
         피해 주세요.
@@ -102,7 +104,7 @@ export default function PinSheet() {
       </form>
       {has && (
         <button className="link danger center" disabled={busy || !full(current)} onClick={() => run('pin:remove', { current }, '2단계 비밀번호를 없앴어요')}>
-          {full(current) ? '2단계 비밀번호 없애기' : '없애려면 지금 비밀번호를 먼저 넣어 주세요'}
+          {full(current) ? '2단계 인증 모두 없애기' : '없애려면 지금 비밀번호를 먼저 넣어 주세요'}
         </button>
       )}
       {has && (
@@ -110,6 +112,8 @@ export default function PinSheet() {
           내가 정한 비밀번호가 아니에요
         </button>
       )}
+      {has && <StrongSecond current={current} onUsed={() => setCurrent('')} />}
+      </div>
     </Sheet>
   );
 }

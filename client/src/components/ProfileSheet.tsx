@@ -58,6 +58,11 @@ export default function ProfileSheet() {
           {user.nickname}
           {friendState === 'friends' && <span className="tag">친구</span>}
         </h2>
+        {user.caution ? (
+          <p className="profile-warn">여러 사람이 이 계정을 신고했어요. 돈이나 개인 정보를 달라고 하면 응하지 마세요.</p>
+        ) : (
+          user.fresh && friendState !== 'friends' && <p className="profile-warn soft">가입한 지 사흘이 안 된 새 계정이에요.</p>
+        )}
         <p className={`profile-status${online ? ' on' : ''}`}>{statusText}</p>
         {statusOf(user) && <p className="status-bubble">{statusOf(user)}</p>}
         <p className={`profile-bio${user.bio ? '' : ' blank'}`}>{user.bio || (statusOf(user) ? '' : '아직 소개를 쓰지 않았어요')}</p>

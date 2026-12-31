@@ -36,7 +36,7 @@ export function bind(socket: S) {
   handle(socket, 'group:nearby', async (d): Promise<{ groups: NearbyGroup[] }> => {
     limit(socket, 'nearby', 20, 60_000, '너무 자주 새로 고치고 있어요. 잠시만요');
     const here = requirePoint(d);
-    const list = await db.groups.within(uid, boxAround(here, JOIN_RADIUS_M));
+    const list = await db.groups.within(uid, boxAround(here, JOIN_RADIUS_M), socket.data.minor);
     const groups = list
       .map(({ lat, lng, ...g }) => ({ ...g, distance: Math.round(distanceM(here, { lat, lng }) / 100) * 100 }))
       .filter((g) => g.distance <= JOIN_RADIUS_M)
@@ -50,7 +50,7 @@ export function bind(socket: S) {
     if ((await db.groups.ownedBy(uid)) >= MAX_OWNED) throw new AppError(`동네 대화방은 ${MAX_OWNED}개까지 만들 수 있어요`);
     limit(socket, 'group', 5, 3_600_000, '대화방을 너무 자주 만들고 있어요. 잠시 뒤에 해 주세요');
     const id = newId();
-    await db.groups.create({ id, title, owner: uid, lat: snap(here.lat), lng: snap(here.lng) });
+    await db.groups.create({ id, title, owner: uid, lat: snap(here.lat), lng: snap(here.lng), minor: socket.data.minor });
     await db.addMessage(id, uid, { kind: 'system', body: `${socket.data.name} 님이 동네 대화방을 열었어요` });
     const room = await db.getRoom(id, uid);
     toUser(uid).emit('room:upsert', { room });
@@ -60,7 +60,8 @@ export function bind(socket: S) {
   handle(socket, 'group:join', async (d) => {
     const here = requirePoint(d);
     const spot = typeof d.roomId === 'string' ? await db.groups.spot(d.roomId) : undefined;
-    if (!spot) throw new AppError('사라진 대화방이에요');
+    // 청소년이 연 방은 청소년끼리, 성인이 연 방은 성인끼리. 있는지조차 알리지 않는다
+    if (!spot || !!spot.minor !== socket.data.minor) throw new AppError('사라진 대화방이에요');
     if (await db.groups.isBanned(d.roomId, uid)) throw new AppError('들어갈 수 없는 대화방이에요');
     if (distanceM(here, spot) > JOIN_RADIUS_M) throw new AppError('이 동네에 있을 때만 들어갈 수 있어요');
     const how = await db.groups.join(d.roomId, uid, GROUP_MAX_MEMBERS);

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { CallKind, Friend, IceServer, InitPayload, MapTiles, Me, Message, PublicUser, Room, RoomPatch, Suspended } from '../../shared/types';
+import type { CallKind, Friend, IceServer, InitPayload, MapTiles, Me, Message, PublicUser, Room, RoomPatch, ServiceNotice, Suspended } from '../../shared/types';
 import type { LegalDocId } from './legalIndex';
 import { forgetAllMedia, forgetMedia } from './media';
 import type { PushState } from './push';
@@ -63,7 +63,7 @@ export interface Typing {
 }
 
 /** 아래에서 올라오는 창 가운데 지금 열린 것 */
-export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | 'pin' | 'leave' | null;
+export type Sheet = 'people' | 'groups' | 'tags' | 'visibility' | 'devices' | 'members' | 'pin' | 'leave' | 'lock' | 'locviews' | null;
 
 export type Theme = 'system' | 'light' | 'dark';
 
@@ -80,7 +80,9 @@ interface State {
   ready: boolean;
   connected: boolean;
   /** 처음 화면을 열지 못하고 있는 까닭 */
-  stuck: 'too_many' | 'offline' | null;
+  stuck: 'too_many' | 'offline' | 'maintenance' | null;
+  /** 서비스 알림 띠 (점검 안내 등) */
+  service: ServiceNotice | null;
   ttlMs: number;
   timeOffset: number;
   iceServers: IceServer[];
@@ -164,6 +166,7 @@ export const useStore = create<State>()(() => ({
   signedIn: localStorage.getItem(SIGNED_KEY) === '1',
   me: null,
   ready: false,
+  service: null,
   connected: false,
   stuck: null,
   ttlMs: 24 * 60 * 60 * 1000,
@@ -223,6 +226,7 @@ export function resetSession() {
   set({
     me: null,
     ready: false,
+  service: null,
     connected: false,
     stuck: null,
     rooms: {},
@@ -301,6 +305,7 @@ export function applyInit(p: InitPayload) {
     ready: true,
     connected: true,
     stuck: null,
+    service: p.service ?? null,
     ttlMs: p.ttlMs,
     timeOffset: p.serverTime - Date.now(),
     iceServers: p.iceServers,

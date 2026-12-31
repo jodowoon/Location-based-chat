@@ -1,5 +1,6 @@
 // 친구, 차단, 신고.
 import * as db from '../../db';
+import * as presence from '../../presence';
 import * as push from '../../push';
 import * as storage from '../../storage';
 import { REPORT_REASONS } from '../../../shared/types';
@@ -22,6 +23,9 @@ async function pushFriendNews(to: string, fromId: string, text: string) {
   const from = (await db.getPublicUser(fromId))!;
   void push.pushToUser(to, { title: from.nickname, body: text, plain: '친구 소식이 있어요', tag: `friend:${fromId}`, url: '/?tab=friends', ...iconOf(from) });
 }
+
+const CAUTION_MS = 30 * 86_400_000;
+const CAUTION_REPORTERS = 3;
 
 export function bind(socket: S) {
   const uid = socket.data.uid;
@@ -126,5 +130,12 @@ export function bind(socket: S) {
       detail,
       evidence,
     });
+    await db.tally.add(`report:${reason}`);
+    // 한 달 사이 서로 다른 세 사람에게 신고를 받으면, 처음 만나는 사람이 조심할 수 있게 프로필에 주의 표시를 붙인다
+    if ((await db.reportersOf(target.id, Date.now() - CAUTION_MS)) >= CAUTION_REPORTERS) {
+      await db.setCaution(target.id, Date.now() + CAUTION_MS);
+      const pub = await db.getPublicUser(target.id);
+      if (pub) presence.setProfile(pub.id, pub);
+    }
   });
 }

@@ -11,6 +11,10 @@ export interface PublicUser {
   status: string;
   /** status 가 사라지는 시각. 상태가 없으면 0 */
   statusUntil: number;
+  /** 가입한 지 사흘이 안 됐다 */
+  fresh?: boolean;
+  /** 최근에 여러 사람에게 신고를 받았다 */
+  caution?: boolean;
 }
 
 /** 내 위치를 누구에게 보일까. all: 모두에게, friends: 친구에게만, none: 비공개 */
@@ -37,15 +41,70 @@ export interface Me extends PublicUser {
   hasPin: boolean;
   /** 누군가 2단계 비밀번호를 초기화해 달라고 했다면 풀리는 시각 */
   pinResetAt: number | null;
+  /** 인증 앱을 이어 두었다 */
+  hasTotp: boolean;
+  /** 청소년 보호 대상(성인이 되기 전)인가. 본인에게만 알려 준다 */
+  minor: boolean;
+  /** 보호자의 요청으로 제한이 걸려 있다 */
+  guarded: boolean;
+  /** 등록한 패스키의 수 */
+  passkeys: number;
   isAdmin: boolean;
 }
+
+/** 등록해 둔 패스키 하나 */
+export interface PasskeyInfo {
+  id: string;
+  name: string;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+/** 내 위치가 보인 기록 하루치의 한 사람 */
+export interface LocView {
+  day: number;
+  at: number;
+  /** 탈퇴한 사람이면 null */
+  viewer: Pick<PublicUser, 'id' | 'nickname' | 'avatar'> | null;
+}
+
+/** 내가 위치를 내보낸 시간 */
+export interface LocSpan {
+  startedAt: number;
+  endedAt: number | null;
+}
+
+/** 비밀 메시지를 받을 수 있는 기기의 공개 열쇠 */
+export interface E2eKey {
+  userId: string;
+  sessionId: string;
+  pub: string;
+}
+
+/** 비밀 메시지 봉투. 서버는 이 안의 글을 읽을 수 없다 */
+export interface SecretEnvelope {
+  v: 1;
+  /** 보낸 기기와 그 공개 열쇠 */
+  sid: string;
+  spk: string;
+  /** 이 메시지에만 쓴 열쇠 */
+  epk: string;
+  iv: string;
+  ct: string;
+  /** 받는 기기마다: 내용 열쇠를 그 기기만 풀 수 있게 감싼 것 */
+  to: Record<string, string>;
+}
+
+/** 새 계정 표시가 붙는 기간 */
+export const FRESH_MS = 3 * 86_400_000;
 
 /**
  * text: 글, image: 사진(body 는 주소), voice: 음성 메시지(body 는 주소, sec 는 길이),
  * call: 통화 기록(body 는 CallLog 를 JSON 으로 적은 것), system: 들어옴·나감 안내, deleted: 보낸 사람이 지운 메시지,
- * poll: 단체방 투표(body 는 PollBody 를 JSON 으로 적은 것)
+ * poll: 단체방 투표(body 는 PollBody 를 JSON 으로 적은 것),
+ * secret: 비밀 메시지(body 는 SecretEnvelope 를 JSON 으로 적은 것. 받는 기기에서만 풀린다)
  */
-export type MessageKind = 'text' | 'image' | 'voice' | 'call' | 'system' | 'deleted' | 'poll';
+export type MessageKind = 'text' | 'image' | 'voice' | 'call' | 'system' | 'deleted' | 'poll' | 'secret';
 
 /** 투표의 질문과 고를 것들 */
 export interface PollBody {
@@ -204,6 +263,8 @@ export interface InitPayload {
   relayOnly: boolean;
   /** 푸시 알림 구독에 쓰는 서버 공개 열쇠 */
   pushKey: string;
+  /** 서비스 알림 띠 */
+  service?: ServiceNotice | null;
   mapTiles: MapTiles;
   /** 번역을 쓸 수 있다 (서버에 번역 서비스가 이어져 있다) */
   translate: boolean;
@@ -220,6 +281,8 @@ export interface MapTiles {
 export interface Suspended {
   until: number;
   reason: string;
+  /** 이의를 제기할 때 내는 표 (로그인하지 못한 채로도 낼 수 있게) */
+  appealTicket?: string;
 }
 
 export interface MapUser {
@@ -315,7 +378,7 @@ export const INTERESTS = [
 ] as const;
 
 /** 약관 판. 약관 내용을 바꾸면 이 값을 올린다 — 모든 사람이 다음 접속 때 다시 동의하게 된다 */
-export const LEGAL_VERSION = '2026-12-26.1';
+export const LEGAL_VERSION = '2026-12-31.1';
 /** 가입할 수 있는 가장 어린 나이(만) */
 export const MIN_AGE = 14;
 /** 이 날짜가 지나면 사실상 풀리지 않는 정지(영구 정지)를 뜻한다 */
@@ -328,6 +391,7 @@ export const REPORT_REASONS = {
   scam: '사기·금전 요구',
   minor: '미성년자 관련',
   fake: '사칭·가짜 프로필',
+  illegal: '불법 촬영물·성착취물',
   etc: '그 밖의 문제',
 } as const;
 export type ReportReason = keyof typeof REPORT_REASONS;
@@ -405,7 +469,68 @@ export interface AdminLog {
   at: number;
 }
 
-export type AdminAction = 'none' | 'warn' | 'suspend7' | 'suspend30' | 'ban';
+export type AdminAction = 'none' | 'warn' | 'suspend1' | 'suspend7' | 'suspend30' | 'ban';
+
+/** 조치는 가벼운 것부터 차례로 올라간다. 최근 1년 동안 받은 조치의 수만큼 다음 칸으로 간다 */
+export const SANCTION_STEPS = ['warn', 'suspend1', 'suspend7', 'suspend30', 'ban'] as const;
+export type SanctionAction = (typeof SANCTION_STEPS)[number];
+export const SANCTION_NAMES: Record<AdminAction, string> = { none: '문제없음', warn: '경고', suspend1: '1일 정지', suspend7: '7일 정지', suspend30: '30일 정지', ban: '영구 정지' };
+export const SANCTION_DAYS: Record<SanctionAction, number> = { warn: 0, suspend1: 1, suspend7: 7, suspend30: 30, ban: -1 };
+export const nextSanction = (past: number): SanctionAction => SANCTION_STEPS[Math.min(Math.max(0, past), SANCTION_STEPS.length - 1)];
+
+export interface Sanction {
+  id: number;
+  action: SanctionAction;
+  reason: string;
+  createdAt: number;
+  until: number;
+  revoked: boolean;
+}
+
+export const APPEAL_MAX = 500;
+export interface Appeal {
+  id: number;
+  status: 'open' | 'accepted' | 'rejected';
+  text: string;
+  answer: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+/** 운영자가 보는 이의 제기 */
+export interface AdminAppeal extends Appeal {
+  userId: string;
+  nickname: string;
+  sanction: Sanction | null;
+  /** 그 사람이 받은 조치들 */
+  history: Sanction[];
+}
+
+/** 모든 사람에게 보이는 알림 띠. maintenance: 점검 중 (운영자만 들어올 수 있다) */
+export interface ServiceNotice {
+  text: string;
+  maintenance: boolean;
+  at: number;
+}
+export const SERVICE_NOTICE_MAX = 120;
+
+/** 달마다 센 운영 숫자 */
+export interface TransparencyMonth {
+  month: string;
+  reports: number;
+  byReason: Partial<Record<ReportReason, number>>;
+  actions: Partial<Record<AdminAction, number>>;
+  appeals: number;
+  appealsAccepted: number;
+  blockedUploads: number;
+  agencyRequests: number;
+  agencyProvided: number;
+}
+
+/** 청소년 보호법의 기준: 만 19세가 되는 해의 1월 1일(한국 시각)부터 성인으로 본다 */
+export function adultFrom(birthDate: string): number | null {
+  const m = /^(\d{4})-\d{2}-\d{2}$/.exec(birthDate);
+  return m ? Date.UTC(Number(m[1]) + 19, 0, 1) - 9 * 3600_000 : null;
+}
 
 /** 사용자 화면에서 난 오류. 같은 오류는 한 줄로 모인다 */
 export interface AdminError {

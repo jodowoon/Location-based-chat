@@ -1,5 +1,5 @@
 // 지도와 주변 목록. 보는 화면마다 그 안의 사람만, 바뀐 것만 보낸다.
-import { MAP_MAX_USERS, MAP_TICK_MS, OFFLINE_LINGER_MS } from '../config';
+import { MAP_MAX_USERS, MAP_TICK_MS, OFFLINE_LINGER_MS, LOC_VIEW_FLUSH_MS } from '../config';
 import * as db from '../db';
 import * as presence from '../presence';
 import { INTERESTS, NEARBY_RADIUS_M, USERS_MIN_ZOOM } from '../../shared/types';
@@ -27,18 +27,20 @@ export function boxAround(p: { lat: number; lng: number }, m: number): presence.
  * 이 사람이 볼 수 있는 사람만 고르는 함수를 만든다. 위치가 밖으로 나가는 모든 길(지도·묶음 숫자·주변 목록)이 이것을 거친다.
  * 나 자신과 차단한 사이는 빼고, "친구에게만" 공개한 사람은 친구일 때만 통과한다.
  */
-function sightOf(uid: string, tags?: string[]): (e: presence.Entry) => boolean {
+function sightOf(uid: string, minor: boolean, tags?: string[]): (e: presence.Entry) => boolean {
   const hidden = hiddenOf.get(uid);
   const friends = friendsOf.get(uid);
   return (e) =>
     e.id !== uid &&
     !hidden?.has(e.id) &&
     (e.vis === 'all' || !!friends?.has(e.id)) &&
+    // 성인과 청소년은 친구가 아니면 서로의 지도에 나오지 않는다
+    (e.minor === minor || !!friends?.has(e.id)) &&
     (!tags?.length || e.p.tags.some((t) => tags.includes(t)));
 }
 
 function pushUsers(socket: S, view: MapView) {
-  const canSee = sightOf(socket.data.uid, view.tags);
+  const canSee = sightOf(socket.data.uid, socket.data.minor, view.tags);
   let list: presence.Entry[] = [];
   presence.forEachIn(view, (e) => {
     if (canSee(e)) list.push(e);
@@ -71,6 +73,7 @@ function pushUsers(socket: S, view: MapView) {
       continue;
     }
     delta.up.push({ id: e.id, lat: e.lat, lng: e.lng, on: e.on, ...(prev?.[3] === e.pv ? {} : { p: e.p }) });
+    if (!prev) noteView(e.id, socket.data.uid);
     sent.set(e.id, [e.lat, e.lng, e.on, e.pv]);
   }
   for (const id of sent.keys()) {
@@ -87,7 +90,7 @@ function pushUsers(socket: S, view: MapView) {
 const CLUSTER_CELL = 0.02;
 
 function pushClusters(socket: S, view: MapView) {
-  const canSee = sightOf(socket.data.uid, view.tags);
+  const canSee = sightOf(socket.data.uid, socket.data.minor, view.tags);
   // 칸은 정해 둔 몇 가지 크기만 쓰고, 자리는 그 칸의 1/4 단위로 맞춘다. 화면을 아주 좁게 달라고 해도 칸은 약 2km 보다 작아지지 않는다 —
   // 그러지 않으면 "1명"짜리 묶음의 자리가 곧 그 사람의 정확한 위치라, 들여다본 칸 수를 세는 아래의 제한이 소용없다
   const step = Math.max(0, Math.round(Math.log2(Math.max(view.n - view.s, view.e - view.w) / 6 / CLUSTER_CELL)) || 0);
@@ -187,13 +190,13 @@ export function bind(socket: S) {
       });
     }
     if (presence.get(uid)) {
-      presence.setLocation(uid, p.lat, p.lng, vis, socket.data.phone);
+      presence.setLocation(uid, p.lat, p.lng, vis, socket.data.phone, socket.data.minor);
       return;
     }
     void db.getPublicUser(uid).then((me) => {
       // 읽는 사이에 비공개로 바꿨거나 나갔으면 올리지 않는다
       const still = visibilityOf.get(uid);
-      if (me && still && still !== 'none' && socket.connected) presence.setLocation(uid, p.lat, p.lng, still, socket.data.phone, me);
+      if (me && still && still !== 'none' && socket.connected) presence.setLocation(uid, p.lat, p.lng, still, socket.data.phone, socket.data.minor, me);
     }, () => undefined);
   }
 
@@ -244,12 +247,13 @@ export function bind(socket: S) {
     const tags = Array.isArray(d.tags) ? INTERESTS.filter((t) => d.tags.includes(t)) : [];
     const box = boxAround(here, NEARBY_RADIUS_M);
     if (!mayLook(uid, box)) throw new AppError(TOO_FAR);
-    const canSee = sightOf(uid, tags);
+    const canSee = sightOf(uid, socket.data.minor, tags);
     const friends = friendsOf.get(uid);
     const people: NearbyPerson[] = [];
     presence.forEachIn(box, (e) => {
       if (!canSee(e)) return;
       const distance = Math.round(distanceM(here, e));
+      if (distance <= NEARBY_RADIUS_M) noteView(e.id, uid);
       if (distance <= NEARBY_RADIUS_M) people.push({ user: e.p, distance, online: e.on, friend: !!friends?.has(e.id) });
     });
     return { people: people.sort((a, b) => a.distance - b.distance).slice(0, 50) };
@@ -283,6 +287,38 @@ export function endLocLog(s: S) {
   });
 }
 
+// ───────── 내 위치가 누구에게 보였는지
+// 위치를 준 사실을 본인이 확인할 수 있게, 핀 하나하나가 누구의 화면에 나갔는지 하루 단위로 남긴다.
+// 지도가 움직일 때마다 적으면 DB 가 버티지 못하므로 모았다가 한 번에 적고, 오늘 이미 적은 짝은 다시 적지 않는다.
+
+let viewDay = 0;
+let viewSeen = new Set<string>();
+let viewQueue: { owner: string; viewer: string; day: number; at: number }[] = [];
+
+function noteView(owner: string, viewer: string) {
+  const now = Date.now();
+  const day = Math.floor(now / DAY_MS);
+  if (day !== viewDay || viewSeen.size > 300_000) {
+    viewDay = day;
+    viewSeen = new Set();
+  }
+  const key = `${owner}|${viewer}`;
+  if (viewSeen.has(key)) return;
+  viewSeen.add(key);
+  viewQueue.push({ owner, viewer, day, at: now });
+}
+
+export async function flushViews() {
+  if (!viewQueue.length) return;
+  const rows = viewQueue;
+  viewQueue = [];
+  try {
+    for (let i = 0; i < rows.length; i += 200) await db.locViews.add(rows.slice(i, i + 200));
+  } catch (e) {
+    console.error('[loc-views]', (e as Error).message);
+  }
+}
+
 // ───────── 되풀이하는 일
 
 let tick = 0;
@@ -300,6 +336,8 @@ export function startMap() {
     }
     if (tick % 30 === 0) presence.sweep(OFFLINE_LINGER_MS);
   }, MAP_TICK_MS);
+
+  setInterval(() => void flushViews(), LOC_VIEW_FLUSH_MS).unref();
 
   // 이 프로세스에서 바뀐 위치를 0.2초마다 묶어 다른 프로세스에 보낸다
   setInterval(() => {

@@ -93,8 +93,22 @@ export async function fuzz(stage: Stage) {
     'poll:vote': { id: 1, choices: [0] },
     'poll:close': { id: 1 },
     'group:notice': { roomId, id: 1 },
+    'admin:appeals': { open: true },
+    'admin:appeal': { id: 1, accept: false, answer: '답' },
+    'admin:block-evidence': { id: 1 },
+    'admin:transparency': {},
+    'totp:begin': { pin: '000000' },
+    'totp:confirm': { code: '000000' },
+    'totp:remove': { pin: '000000' },
+    'passkey:list': {},
+    'passkey:options': { pin: '000000' },
+    'passkey:add': { pin: '000000', id: 'x', publicKey: 'x', clientData: 'x', authData: 'x', name: '기기' },
+    'passkey:remove': { pin: '000000', id: 'x' },
+    'loc:views': {},
+    'e2e:register': { pub: 'x' },
+    'e2e:keys': { roomId },
   };
-  const missing = eventsInCode().filter((e) => !(e in good) && !['disconnect', 'account:delete', 'device:list', 'pin:set', 'pin:undo', 'pin:keep', 'loc:stop', 'admin:stats'].includes(e));
+  const missing = eventsInCode().filter((e) => !(e in good) && !['disconnect', 'account:delete', 'device:list', 'pin:set', 'pin:undo', 'pin:keep', 'loc:stop', 'admin:stats', 'admin:service'].includes(e));
   check('서버가 받는 이벤트를 빠짐없이 두드려 본다', !missing.length, missing);
 
   const pids = async () => (await peek.all<{ pid: number }>('SELECT pid FROM worker_stats ORDER BY pid')).map((r) => r.pid).join();

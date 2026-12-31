@@ -3,6 +3,7 @@ import * as db from '../../db';
 import * as presence from '../../presence';
 import * as storage from '../../storage';
 import type { PublicUser, Visibility } from '../../../shared/types';
+import * as second from '../../second';
 import * as auth from '../../auth';
 import * as push from '../../push';
 import { emitTo, handle, io, kickSessions, limit, listen, localSockets, notifyPeers, requireUser, tooFast, userRoom, type S } from '../io';
@@ -49,6 +50,7 @@ export function bind(socket: S) {
     if (d.notify !== undefined) next.notify = cleanNotify(d.notify, cur.notify);
     if (d.visibility !== undefined) {
       if (!['all', 'friends', 'none'].includes(d.visibility)) throw new AppError('공개 범위를 확인해 주세요');
+      if (d.visibility === 'all' && socket.data.guarded) throw new AppError('보호자의 요청으로 위치는 친구에게만 보일 수 있어요');
       next.visibility = d.visibility as Visibility;
     }
     if (d.avatar === null) next.avatar = null;
@@ -189,6 +191,105 @@ export function bind(socket: S) {
     await unpinOthers();
     warn(uid, '2단계 비밀번호를 없앴어요. 본인이 아니면 바로 다시 정해 주세요.', socket);
     return tellMe();
+  });
+
+  // ── 인증 앱과 패스키: 2단계 비밀번호 위에 얹는 더 강한 방법. 넣고 빼려면 지금 비밀번호를 맞혀야 한다
+
+  const needPin = async (current: unknown) => {
+    if (!(await db.pins.get(uid))) throw new AppError('먼저 2단계 비밀번호를 정해 주세요', 'pin_first');
+    await auth.checkPin(uid, current);
+  };
+  const passkeyErrors = async <T>(job: () => Promise<T>): Promise<T> => {
+    try {
+      return await job();
+    } catch (e) {
+      if (e instanceof second.PasskeyError) throw new AppError(e.message, 'passkey');
+      throw e;
+    }
+  };
+
+  handle(socket, 'totp:begin', async (d) => {
+    limit(socket, 'second', 20, 3_600_000, '잠시 뒤에 다시 해 주세요');
+    await needPin(d.current);
+    const secret = second.newTotpSecret();
+    socket.data.totpPending = secret;
+    return { secret, uri: second.totpUri(secret, socket.data.name) };
+  });
+
+  /** 앱이 만든 코드를 한 번 맞혀야 저장한다 — 잘못 옮겨 적고 켜서 스스로 잠기는 일이 없게 */
+  handle(socket, 'totp:confirm', async (d) => {
+    limit(socket, 'second', 20, 3_600_000, '잠시 뒤에 다시 해 주세요');
+    const secret = socket.data.totpPending;
+    if (!secret) throw new AppError('처음부터 다시 해 주세요');
+    const step = second.checkTotp(secret, typeof d.code === 'string' ? d.code.replace(/\D/g, '') : d.code);
+    if (step === null) throw new AppError('코드가 맞지 않아요. 앱에 지금 보이는 여섯 자리를 넣어 주세요');
+    socket.data.totpPending = undefined;
+    await db.second.setTotp(uid, secret, step);
+    warn(uid, "인증 앱을 이었어요. 이제 새 기기에서는 인증 앱의 코드로 확인해요. 본인이 아니면 '2단계 비밀번호'에서 바로 물려 주세요.", socket);
+    return tellMe();
+  });
+
+  handle(socket, 'totp:remove', async (d) => {
+    await needPin(d.current);
+    await db.second.setTotp(uid, null);
+    warn(uid, '인증 앱 연결을 끊었어요.', socket);
+    return tellMe();
+  });
+
+  handle(socket, 'passkey:list', async () => ({ passkeys: await db.second.passkeys(uid) }));
+
+  handle(socket, 'passkey:options', (d) =>
+    passkeyErrors(async () => {
+      limit(socket, 'second', 20, 3_600_000, '잠시 뒤에 다시 해 주세요');
+      const rp = second.rpOf(socket.handshake.headers.origin);
+      await needPin(d.current);
+      const have = await db.second.passkeys(uid);
+      if (have.length >= 5) throw new AppError('패스키는 5개까지 둘 수 있어요');
+      socket.data.passkeyChallenge = second.newChallenge();
+      return {
+        challenge: socket.data.passkeyChallenge,
+        rpId: rp.rpId,
+        user: { id: Buffer.from(uid).toString('base64url'), name: socket.data.name },
+        exclude: have.map((k) => k.id),
+      };
+    }),
+  );
+
+  handle(socket, 'passkey:add', (d) =>
+    passkeyErrors(async () => {
+      const challenge = socket.data.passkeyChallenge;
+      if (!challenge) throw new AppError('처음부터 다시 해 주세요');
+      socket.data.passkeyChallenge = undefined;
+      const rp = second.rpOf(socket.handshake.headers.origin);
+      const made = second.verifyRegistration(d.cred, challenge, rp);
+      const name = (typeof d.name === 'string' ? d.name : '').replace(/\s+/g, ' ').trim().slice(0, 30) || '패스키';
+      if (!(await db.second.addPasskey(uid, { ...made, rpId: rp.rpId, name }))) throw new AppError('이미 등록한 패스키예요');
+      warn(uid, "패스키를 등록했어요. 이제 새 기기에서는 패스키로 확인해요. 본인이 아니면 '2단계 비밀번호'에서 바로 물려 주세요.", socket);
+      return { ...(await tellMe()), passkeys: await db.second.passkeys(uid) };
+    }),
+  );
+
+  handle(socket, 'passkey:remove', async (d) => {
+    await needPin(d.current);
+    if (typeof d.id !== 'string' || !(await db.second.removePasskey(uid, d.id))) throw new AppError('없는 패스키예요');
+    warn(uid, '패스키를 지웠어요.', socket);
+    return { ...(await tellMe()), passkeys: await db.second.passkeys(uid) };
+  });
+
+  // ── 내 위치가 보인 기록
+  handle(socket, 'loc:views', async () => {
+    limit(socket, 'locviews', 20, 60_000, '잠시 뒤에 다시 해 주세요');
+    const since = Date.now() - 30 * 86_400_000;
+    return { views: await db.locViews.list(uid, since), spans: await db.locViews.spans(uid, since) };
+  });
+
+  // ── 비밀 메시지: 이 기기의 공개 열쇠를 올린다
+  handle(socket, 'e2e:register', async (d) => {
+    limit(socket, 'e2e', 10, 600_000, '잠시 뒤에 다시 해 주세요');
+    const raw = typeof d.pub === 'string' && /^[\w-]{87}$/.test(d.pub) ? Buffer.from(d.pub, 'base64url') : null;
+    if (!raw || raw.length !== 65 || raw[0] !== 4) throw new AppError('열쇠를 읽을 수 없어요');
+    await db.e2e.put(socket.data.sessionId, uid, d.pub);
+    return { sessionId: socket.data.sessionId };
   });
 
   /** 운영자 화면에 들어가기 전에 한 번 더 확인한다 */

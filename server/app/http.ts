@@ -10,12 +10,14 @@ import * as db from '../db';
 import * as storage from '../storage';
 import { SearchBusy, searchPlaces } from '../geocode';
 import { sameText } from '../keys';
-import { MIN_AGE } from '../../shared/types';
+import { APPEAL_MAX, MIN_AGE, REPORT_REASONS } from '../../shared/types';
+import { inMaintenance, service } from './service';
 import { clientIp, counter, getHttpsPort, hostOk, isNearby, isPlainLan, isSecure, originOk, sessionCookie, tokenOf } from './guard';
 import { bindInstall } from './install';
 import { kickSessions } from './io';
 import { warn } from './security';
-import { AppError, cleanNickname, deviceName, newId, requireAgreement, requireBirthDate, sha256, dropNul } from './validate';
+import * as second from '../second';
+import { AppError, chars, cleanNickname, cleanText, deviceName, newId, requireAgreement, requireBirthDate, sha256, dropNul } from './validate';
 
 export const app = express();
 app.disable('x-powered-by');
@@ -166,7 +168,8 @@ function authRoute(fn: (req: express.Request, res: express.Response) => Promise<
 /** how.isNew: 방금 가입했다, how.pinned: 2단계 비밀번호까지 확인했다 */
 async function startSession(userId: string, req: express.Request, res: express.Response, how: { isNew?: boolean; pinned?: boolean } = {}) {
   const suspended = await db.getSuspension(userId);
-  if (suspended) throw new HttpError('이용이 제한된 계정이에요', 403, { suspended });
+  if (suspended) throw new HttpError('이용이 제한된 계정이에요', 403, { suspended: { ...suspended, appealTicket: auth.appealTicket(userId) } });
+  if (inMaintenance() && !(await db.getMe(userId))?.isAdmin) throw new HttpError(service()?.text ?? '서비스를 점검하고 있어요', 503, { code: 'maintenance', service: service() });
   const device = deviceName(req.headers['user-agent']);
   // 새 기기에 열쇠를 주기 전에, 이미 쓰고 있는 기기들에 알린다
   if (!how.isNew) warn(userId, `새 기기(${device || '알 수 없는 기기'})에서 로그인했어요. 본인이 아니면 '로그인한 기기'에서 바로 로그아웃시키세요.`);
@@ -182,7 +185,8 @@ async function startSession(userId: string, req: express.Request, res: express.R
 /** 휴대폰 인증을 마친 기존 회원. 2단계 비밀번호를 정해 두었으면 그것까지 확인해야 들어온다 */
 async function enter(userId: string, verified: auth.VerifiedPhone, req: express.Request, res: express.Response) {
   const pin = await auth.needsPin(userId);
-  return pin ? { pinTicket: await auth.issueTicket(verified, userId), resetAt: pin.resetAt } : startSession(userId, req, res);
+  if (!pin) return startSession(userId, req, res);
+  return { pinTicket: await auth.issueTicket(verified, userId), resetAt: pin.resetAt, methods: await auth.secondMethods(userId) };
 }
 
 app.post('/api/auth/request', authRoute((req) => auth.requestCode(req.body?.phone, clientIp(req), isNearby(req), req.body?.requestId)));
@@ -201,9 +205,57 @@ app.post(
   '/api/auth/pin',
   authRoute(async (req, res) => {
     const userId = await auth.peekPinTicket(req.body?.ticket);
+    if (!(await auth.secondMethods(userId)).pin) throw new AppError('인증 앱이나 패스키로 확인해 주세요', 'strong_needed');
     await auth.checkPin(userId, req.body?.pin);
     await auth.redeemTicket(req.body?.ticket);
     await db.pins.cancelReset(userId); // 문자와 비밀번호를 모두 통과했으니 본인이다
+    return startSession(userId, req, res, { pinned: true });
+  }),
+);
+
+app.post(
+  '/api/auth/totp',
+  authRoute(async (req, res) => {
+    const userId = await auth.peekPinTicket(req.body?.ticket);
+    await auth.checkTotpCode(userId, req.body?.code);
+    await auth.redeemTicket(req.body?.ticket);
+    await db.pins.cancelReset(userId);
+    return startSession(userId, req, res, { pinned: true });
+  }),
+);
+
+const passkeyRoute = (fn: (req: express.Request, res: express.Response) => Promise<unknown>) =>
+  authRoute(async (req, res) => {
+    try {
+      return await fn(req, res);
+    } catch (e) {
+      if (e instanceof second.PasskeyError) throw new AppError(e.message, 'passkey');
+      throw e;
+    }
+  });
+
+// 패스키로 들어오기: ① 이 계정의 패스키 목록과 일회용 값을 받고 ② 기기가 서명한 것을 보낸다
+app.post(
+  '/api/auth/passkey/options',
+  passkeyRoute(async (req) => {
+    const userId = await auth.peekPinTicket(req.body?.ticket);
+    const rp = second.rpOf(req.headers.origin);
+    return { challenge: auth.passkeyChallenge(req.body.ticket), rpId: rp.rpId, allow: await db.second.passkeyIds(userId, rp.rpId) };
+  }),
+);
+
+app.post(
+  '/api/auth/passkey',
+  passkeyRoute(async (req, res) => {
+    const userId = await auth.peekPinTicket(req.body?.ticket);
+    const rp = second.rpOf(req.headers.origin);
+    const cred = req.body?.cred;
+    const stored = typeof cred?.id === 'string' ? await db.second.passkey(userId, cred.id) : undefined;
+    if (!stored) throw new second.PasskeyError('이 계정에 등록된 패스키가 아니에요');
+    const counter = second.verifyAssertion(cred, { alg: stored.alg, publicKey: stored.public_key, counter: stored.counter, rpId: stored.rp_id }, auth.passkeyChallenge(req.body.ticket), rp);
+    await auth.redeemTicket(req.body?.ticket);
+    await db.second.usePasskey(stored.id, counter);
+    await db.pins.cancelReset(userId);
     return startSession(userId, req, res, { pinned: true });
   }),
 );
@@ -265,6 +317,85 @@ app.post(
     return startSession(id, req, res, { isNew: true });
   }),
 );
+
+// ───────── 이의 제기
+// 정지된 사람은 앱에 들어올 수 없으므로 로그인 없이 받는다. 누구인지는 정지를 알릴 때 준 표나 이 기기의 로그인 쿠키로 안다.
+
+async function appellant(req: express.Request): Promise<string> {
+  const byTicket = auth.peekAppealTicket(req.body?.ticket);
+  const token = tokenOf(req);
+  const userId = byTicket ?? (token ? (await db.getSession(sha256(token)))?.me.id : null);
+  if (!userId) throw new HttpError('다시 로그인한 뒤에 해 주세요', 401);
+  return userId;
+}
+const appealState = async (userId: string) => ({
+  suspended: await db.getSuspension(userId),
+  sanction: await db.sanctions.current(userId),
+  appeal: await db.appeals.latestOf(userId),
+});
+
+app.post('/api/appeal/status', authRoute(async (req) => appealState(await appellant(req))));
+
+app.post(
+  '/api/appeal',
+  authRoute(async (req) => {
+    const userId = await appellant(req);
+    if (hits.add(`appeal:${userId}`) > 5) throw new HttpError('잠시 뒤에 다시 해 주세요', 429);
+    if (!(await db.getSuspension(userId))) throw new AppError('지금은 이용이 제한돼 있지 않아요');
+    const text = cleanText(req.body?.text, APPEAL_MAX);
+    if (chars(text) < 10) throw new AppError('무엇이 잘못됐는지 열 글자 이상 적어 주세요');
+    const sanction = await db.sanctions.current(userId);
+    if (!(await db.appeals.add(userId, sanction?.id ?? null, text))) throw new AppError('이 조치에는 이미 이의를 제기했어요', 'already');
+    return appealState(userId);
+  }),
+);
+
+// ───────── 서비스 상태와 투명성 보고 (누구나 볼 수 있다)
+
+app.get('/status', async (_req, res) => {
+  let dbOk = true;
+  try {
+    await db.ping();
+  } catch {
+    dbOk = false;
+  }
+  const notice = service();
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk && !notice?.maintenance,
+    state: !dbOk ? 'down' : notice?.maintenance ? 'maintenance' : 'up',
+    notice: notice ? { text: notice.text, since: notice.at } : null,
+    time: Date.now(),
+  });
+});
+
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+app.get('/transparency', async (req, res) => {
+  try {
+    const months = await db.tally.months(12);
+    if (req.query.format === 'json') return void res.json({ months });
+    const sum = (o: object) => Object.values(o).reduce((a: number, b) => a + Number(b), 0);
+    const rows = months
+      .map(
+        (m) => `<tr><th scope="row">${esc(m.month)}</th><td>${m.reports}</td><td>${m.actions.warn ?? 0}</td><td>${sum(m.actions) - (m.actions.warn ?? 0) - (m.actions.ban ?? 0)}</td><td>${m.actions.ban ?? 0}</td><td>${m.appeals}</td><td>${m.appealsAccepted}</td><td>${m.blockedUploads}</td><td>${m.agencyRequests}</td><td>${m.agencyProvided}</td></tr>`,
+      )
+      .join('');
+    const reasons = Object.entries(REPORT_REASONS)
+      .map(([k, name]) => `<tr><th scope="row">${esc(String(name))}</th>${months.map((m) => `<td>${(m.byReason as Record<string, number>)[k] ?? 0}</td>`).join('')}</tr>`)
+      .join('');
+    res.setHeader('Cache-Control', 'public, max-age=600');
+    res.send(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>곁 투명성 보고</title>
+<style>body{font:15px/1.6 -apple-system,'Apple SD Gothic Neo','Noto Sans KR',sans-serif;color:#1e1638;background:#f8f6fe;margin:0;padding:28px 18px 60px}main{max-width:860px;margin:0 auto}h1{font-size:24px;margin:0 0 4px}h2{font-size:17px;margin:34px 0 10px}p{color:#5a5273;margin:6px 0}
+.wrap{overflow-x:auto;background:#fff;border:1px solid #e9e4f6;border-radius:14px}table{border-collapse:collapse;width:100%;min-width:640px}th,td{padding:9px 12px;text-align:right;border-bottom:1px solid #e9e4f6;font-variant-numeric:tabular-nums;white-space:nowrap}th{font-weight:600}th[scope=row],thead th:first-child{text-align:left}thead th{background:#f6f3fe;color:#4a2fbf;font-size:13px}tr:last-child td,tr:last-child th{border-bottom:0}</style></head>
+<body><main><h1>곁 투명성 보고</h1><p>신고를 얼마나 받았고 어떻게 처리했는지, 수사기관 등의 자료 요청에 어떻게 응했는지를 달마다 세어 공개합니다. 숫자만 담고, 누구의 일인지는 담지 않습니다.</p>
+<h2>달마다</h2><div class="wrap"><table><thead><tr><th>달</th><th>받은 신고</th><th>경고</th><th>기간 정지</th><th>영구 정지</th><th>이의 제기</th><th>받아들인 이의</th><th>막은 사진</th><th>기관 요청</th><th>자료 제공</th></tr></thead><tbody>${rows || '<tr><td colspan="10" style="text-align:center;color:#8f88a6">아직 센 숫자가 없습니다</td></tr>'}</tbody></table></div>
+${months.length ? `<h2>사유별 신고</h2><div class="wrap"><table><thead><tr><th>사유</th>${months.map((m) => `<th>${esc(m.month)}</th>`).join('')}</tr></thead><tbody>${reasons}</tbody></table></div>` : ''}
+<h2>알아 두실 것</h2><p>운영자는 대화를 미리 들여다보지 않습니다. 신고가 들어온 대화만, 신고에 붙은 범위 안에서 확인하며 누가 언제 열어 봤는지 기록합니다.</p><p>비밀 메시지는 보내고 받는 기기에서만 풀 수 있어 운영자도, 자료를 요청한 기관도 내용을 볼 수 없습니다.</p><p>조치는 경고, 1일, 7일, 30일, 영구 정지의 차례로 올라가며, 조치를 받은 사람은 이의를 제기할 수 있습니다.</p></main></body></html>`);
+  } catch (e) {
+    console.error('[transparency]', e);
+    res.status(500).send('잠시 뒤에 다시 시도해 주세요');
+  }
+});
 
 /** 로그인한 사람의 요청이면 누구인지. 아니면 null */
 async function whoIs(req: express.Request) {

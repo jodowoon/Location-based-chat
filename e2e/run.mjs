@@ -139,7 +139,7 @@ try {
   await shot(a, '07-대화방.png');
 
   // 이모티콘, 사진, 부적절한 말
-  await a.locator('.composer .tool').nth(1).tap();
+  await a.tap('.composer [aria-label="이모티콘"]');
   await a.locator('.emoji-panel button').nth(3).tap();
   await a.locator('.emoji-panel button').nth(22).tap();
   await a.tap('.send');
@@ -317,7 +317,7 @@ try {
   const workerRows = await c.locator('.admin-table tbody tr').count();
   ok('운영자는 접속자 수와 서버 프로세스 상태를 볼 수 있다', /지금 접속\s*1[5-9]/.test(statText) && workerRows >= 2, statText.replace(/\n/g, ' ') + ' / 프로세스 ' + workerRows);
   await shot(c, '21-운영자-현황.png');
-  await c.locator('.admin-tabs button').nth(1).tap();
+  await c.locator('.admin-tabs button', { hasText: '신고' }).tap();
   await c.locator('.admin-body .row').first().tap();
   await c.waitForSelector('.evidence li');
   const evText = await c.locator('.evidence').innerText();
@@ -329,12 +329,12 @@ try {
   await b.waitForSelector('text=이용이 제한된 계정이에요', { timeout: 6000 });
   ok('정지하면 그 사람의 화면이 곧바로 이용 제한 안내로 바뀐다', /욕설/.test(await b.locator('.onboarding .lead').innerText()));
   await shot(b, '24-이용제한.png');
-  await b.tap('.onboarding .btn');
+  await b.locator('.onboarding button', { hasText: '처음 화면으로' }).tap();
   const bCode = await verifyPhone(b, '010-5555-0002');
   await b.fill('#code', bCode);
   await b.waitForSelector('text=이용이 제한된 계정이에요', { timeout: 6000 });
   ok('정지 기간에는 다시 로그인해도 들어올 수 없다', (await b.locator('.tabbar').count()) === 0);
-  await c.locator('.admin-tabs button').nth(2).tap();
+  await c.locator('.admin-tabs button', { hasText: '사진' }).tap();
   await c.waitForSelector('.photo-grid li');
   ok('새 프로필 사진이 검수 목록에 올라온다', /도운/.test(await c.locator('.photo-grid').innerText()));
   await shot(c, '23-운영자-사진.png');
@@ -342,7 +342,7 @@ try {
   await a.locator('.tabbar button').nth(3).tap();
   await a.waitForFunction(() => !document.querySelector('.photo .avatar-face img'), null, { timeout: 5000 });
   ok('운영자가 사진을 내리면 본인 프로필에서 바로 빠진다', true);
-  await c.locator('.admin-tabs button').nth(3).tap();
+  await c.locator('.admin-tabs button', { hasText: '사용자' }).tap();
   await c.fill('.admin-search input', '나래');
   await c.tap('.admin-search .chip');
   await c.waitForFunction(() => { const r = document.querySelectorAll('.user-row'); return r.length === 1 && r[0].textContent.includes('나래'); }, null, { timeout: 5000 });

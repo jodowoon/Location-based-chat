@@ -2484,10 +2484,15 @@ button:disabled {
   border-bottom: 1px solid var(--line);
   background: var(--surface);
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.admin-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .admin-tabs button {
-  flex: 1;
+  flex: 1 0 auto;
+  padding: 0 11px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4023,4 +4028,442 @@ button.bubble.deleted {
   .poll li button > i {
     transition: none;
   }
+}
+
+/* ───────── 보안: 2단계 인증, 앱 잠금, 위치를 본 사람, 비밀 메시지, 조심 안내 */
+
+.tag.warn {
+  background: color-mix(in srgb, var(--rose) 16%, transparent);
+  color: var(--rose);
+}
+
+.tag.new {
+  background: color-mix(in srgb, var(--mint) 18%, transparent);
+  color: color-mix(in srgb, var(--mint) 70%, var(--ink));
+}
+
+.profile-warn {
+  margin: 2px 0 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--rose) 11%, transparent);
+  color: var(--rose);
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.profile-warn.soft {
+  background: var(--v-50);
+  color: var(--ink-2);
+}
+
+.risk-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 6px 8px 14px;
+  border-top: 1px solid color-mix(in srgb, var(--rose) 30%, var(--line));
+  background: color-mix(in srgb, var(--rose) 9%, var(--surface));
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.risk-bar > svg {
+  flex: none;
+  color: var(--rose);
+}
+
+.risk-bar span {
+  flex: 1;
+}
+
+.secret-bar {
+  flex: none;
+  margin: 0;
+  padding: 7px 16px;
+  background: var(--v-900);
+  color: #e6defc;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.secret-bar svg {
+  vertical-align: -2px;
+  margin-right: 3px;
+}
+
+.bubble.secret > svg {
+  margin-right: 5px;
+  vertical-align: -1px;
+  opacity: 0.6;
+}
+
+.msg:not(.mine) .bubble.secret {
+  box-shadow: inset 0 0 0 1.5px var(--v-300);
+}
+
+.bubble.secret.unread {
+  color: var(--ink-3);
+  font-size: 13px;
+  font-style: italic;
+}
+
+.msg.mine .bubble.secret.unread {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.safety-sheet {
+  text-align: center;
+}
+
+.safety-number {
+  margin: 8px 0 4px;
+  color: var(--v-600);
+  font-size: 23px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+  word-spacing: 0.3em;
+}
+
+.safety-sheet .sheet-note {
+  text-align: left;
+}
+
+.second-sheet .sheet-scroll {
+  padding-bottom: 8px;
+}
+
+.strong {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.strong h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.strong-item {
+  margin-bottom: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.strong-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.strong-head > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.strong-head b {
+  display: block;
+  font-size: 14.5px;
+}
+
+.strong-head small,
+.strong-warn {
+  color: var(--ink-3);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.strong-warn {
+  margin: 8px 0 0;
+}
+
+.strong .chip:disabled {
+  opacity: 0.4;
+}
+
+.totp-setup {
+  margin-top: 12px;
+}
+
+.totp-setup p {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.totp-secret {
+  display: block;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--v-50);
+  color: var(--ink);
+  font: 600 15px/1.5 ui-monospace, 'SF Mono', Menlo, monospace;
+  letter-spacing: 0.04em;
+  text-align: center;
+  user-select: all;
+  -webkit-user-select: all;
+  word-break: break-all;
+}
+
+.totp-actions {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 14px;
+}
+
+.totp-actions a {
+  text-decoration: none;
+}
+
+.passkeys {
+  margin-top: 8px;
+}
+
+.passkeys .row {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.passkey-btn {
+  margin-bottom: 12px;
+}
+
+.lock-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 400;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  padding: 24px;
+  background: linear-gradient(160deg, var(--v-600), #3a1f9e);
+  color: #fff;
+  text-align: center;
+}
+
+.lock-screen h2 {
+  margin: 0;
+  font-size: 20px;
+}
+
+.lock-screen .code {
+  width: 220px;
+  height: 56px;
+  border: 0;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: 26px;
+  letter-spacing: 0.4em;
+  text-align: center;
+  outline: 0;
+}
+
+.lock-screen .code:focus {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.lock-note {
+  max-width: 260px;
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  opacity: 0.9;
+}
+
+.loc-span {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--v-50);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.loc-day h3 {
+  margin: 14px 0 4px;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.loc-day h3 small {
+  color: var(--ink-3);
+  font-weight: 400;
+}
+
+.loc-day .row {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.gone-face {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--line);
+}
+
+.lang-row select {
+  flex: none;
+  height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--v-50);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.lang-row > span {
+  flex: 1;
+}
+
+/* ───────── 운영: 서비스 알림, 이의 제기 ───────── */
+
+.service-bar {
+  flex: none;
+  margin: 0;
+  padding: calc(var(--safe-top) + 8px) 16px 8px;
+  background: var(--v-900);
+  color: #fff;
+  font-size: 13.5px;
+  line-height: 1.45;
+  text-align: center;
+  word-break: keep-all;
+}
+.service-bar.down {
+  background: var(--rose);
+}
+
+.appeal-box {
+  margin: 22px 0 18px;
+  padding: 18px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.12);
+  text-align: left;
+}
+.appeal-box h3 {
+  margin: 0 0 8px;
+  font-size: 16.5px;
+}
+.appeal-box .fineprint {
+  margin: 0 0 12px;
+  text-align: left;
+}
+.appeal-box textarea {
+  display: block;
+  width: 100%;
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: #fff;
+  color: #1e1638;
+  font: inherit;
+  font-size: 15.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.appeal-box .error {
+  margin: 0 0 10px;
+  color: #ffd6de;
+  font-size: 13.5px;
+}
+.appeal-mine,
+.appeal-answer {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 14.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.appeal-answer {
+  background: #fff;
+  color: #1e1638;
+}
+
+.step-note b {
+  color: var(--v-600);
+}
+.chip.due {
+  box-shadow: 0 0 0 2px var(--v-400);
+}
+.block-photo {
+  margin-bottom: 10px;
+}
+.appeal-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.appeal-list > li {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.appeal-list h3 {
+  margin: 0 0 2px;
+  font-size: 15.5px;
+}
+.appeal-list h3 small {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+.service-now {
+  margin: 0 0 14px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--v-50);
+  border: 1px solid var(--line);
+}
+.service-now.down {
+  border-color: var(--rose);
+}
+.service-now p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.service-now small {
+  display: block;
+  margin-bottom: 10px;
+  color: var(--ink-3);
+}
+.service-text {
+  display: block;
+  width: 100%;
+  margin-bottom: 10px;
+  resize: vertical;
+  font: inherit;
+}
+.admin-scroll {
+  overflow-x: auto;
+}
+.youth-note {
+  margin: 10px 0 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.suspended .back-home {
+  display: block;
+  margin: 8px auto 0;
+  padding: 12px;
+  color: #fff;
+  font-size: 15px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
