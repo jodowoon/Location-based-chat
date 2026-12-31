@@ -7,7 +7,7 @@ import { DATABASE_URL, DATA_DIR, NODE_NAME, PG_POOL, PIN_LOCK_MS, PIN_MAX_TRIES,
 import * as keys from './keys';
 import { slots, type Conn, type Driver, type Param } from './sql/driver';
 import { openSqlite } from './sql/sqlite';
-import { HISTORY_PAGE, INTERESTS, LEGAL_VERSION } from '../shared/types';
+import { HISTORY_PAGE, INTERESTS, LEGAL_VERSION, NOTICE_MAX } from '../shared/types';
 import type {
   AdminError,
   AdminLog,
@@ -21,8 +21,10 @@ import type {
   MessageKind,
   NearbyGroup,
   NotifyPrefs,
+  PollState,
   PublicUser,
   Room,
+  RoomNotice,
   RoomPatch,
   Visibility,
 } from '../shared/types';
@@ -456,13 +458,14 @@ export const getNotify = async (userId: string): Promise<NotifyPrefs> =>
 export const isMuted = (roomId: string, userId: string) => has('SELECT 1 AS x FROM room_members WHERE room_id = $1 AND user_id = $2 AND muted = 1', roomId, userId);
 
 /** 푸시를 보낼 사람들: 그 방에 있고, 알림을 끄지 않았고, 앱을 보고 있지 않고, 알림을 켠 기기가 있는 사람 */
-export const pushTargets = async (roomId: string, exceptId: string): Promise<string[]> =>
+export const pushTargets = async (roomId: string, exceptId: string, called: string[] = []): Promise<string[]> =>
   (
     await db.all<{ id: string }>(
-      `SELECT m.user_id AS id FROM room_members m WHERE m.room_id = $1 AND m.user_id <> $2 AND m.muted = 0
+      `SELECT m.user_id AS id FROM room_members m WHERE m.room_id = $1 AND m.user_id <> $2
+         AND (m.muted = 0${called.length ? ` OR m.user_id IN (${slots(called.length, 3)})` : ''})
          AND NOT EXISTS (SELECT 1 FROM online o WHERE o.user_id = m.user_id AND o.visible = 1)
          AND EXISTS (SELECT 1 FROM push_subs p WHERE p.user_id = m.user_id)`,
-      roomId, exceptId,
+      roomId, exceptId, ...called,
     )
   ).map((r) => r.id);
 
@@ -480,6 +483,8 @@ interface MessageRow {
   client_id: string | null;
   reply_to: number | null;
   sec: number | null;
+  fwd?: number;
+  mentions?: string | null;
   p_sender?: string | null;
   p_kind?: MessageKind | null;
   p_body?: string | null;
@@ -510,6 +515,8 @@ const toMessage = (r: MessageRow, body = openBody(r)): Message => ({
   createdAt: r.created_at,
   ...(r.sec ? { sec: r.sec } : {}),
   ...(r.client_id ? { clientId: r.client_id } : {}),
+  ...(r.fwd ? { fwd: true } : {}),
+  ...(r.mentions ? { mentions: parse<string[]>(r.mentions, []) } : {}),
   // 원래 메시지가 24시간이 지나 사라졌으면 지워진 것으로 보인다
   ...(r.reply_to
     ? { replyTo: { id: r.reply_to, senderId: r.p_sender ?? '', kind: r.p_hidden ? 'deleted' : (r.p_kind ?? 'deleted'), body: r.p_hidden ? '' : quote(r) } }
@@ -538,6 +545,49 @@ async function withReactions(c: Conn, list: Message[]): Promise<Message[]> {
   return list;
 }
 
+/** 투표가 지금 어떻게 되어 있는지 붙인다. mine 은 viewerId 가 고른 것 */
+async function withPolls(c: Conn, list: Message[], viewerId: string): Promise<Message[]> {
+  const ids = list.filter((m) => m.kind === 'poll').map((m) => m.id);
+  if (!ids.length) return list;
+  const state = new Map<number, PollState>();
+  for (const p of await c.all<{ message_id: number; multi: number; options: number; closed: number }>(`SELECT * FROM polls WHERE message_id IN (${slots(ids.length)})`, ...ids)) {
+    state.set(p.message_id, { multi: !!p.multi, closed: !!p.closed, counts: new Array(p.options).fill(0), voters: 0, mine: [] });
+  }
+  const seen = new Map<number, Set<string>>();
+  for (const v of await c.all<{ message_id: number; user_id: string; choice: number }>(
+    `SELECT message_id, user_id, choice FROM poll_votes WHERE message_id IN (${slots(ids.length)}) ORDER BY choice`,
+    ...ids,
+  )) {
+    const s = state.get(v.message_id);
+    if (!s || v.choice < 0 || v.choice >= s.counts.length) continue;
+    s.counts[v.choice]++;
+    (seen.get(v.message_id) ?? seen.set(v.message_id, new Set()).get(v.message_id)!).add(v.user_id);
+    if (v.user_id === viewerId) s.mine.push(v.choice);
+  }
+  for (const m of list) {
+    const s = state.get(m.id);
+    if (s) m.poll = { ...s, voters: seen.get(m.id)?.size ?? 0 };
+  }
+  return list;
+}
+
+export const polls = {
+  /** 표를 바꾼다. choices 가 비어 있으면 표를 거둔다. 마감됐거나 없는 투표면 null */
+  vote: (messageId: number, userId: string, choices: number[]): Promise<PollState | null> =>
+    tx(async (c) => {
+      const p = await c.get<{ multi: number; options: number; closed: number }>('SELECT * FROM polls WHERE message_id = $1', messageId);
+      if (!p || p.closed) return null;
+      const picked = [...new Set(choices)].filter((n) => n >= 0 && n < p.options).slice(0, p.multi ? p.options : 1);
+      await c.run('DELETE FROM poll_votes WHERE message_id = $1 AND user_id = $2', messageId, userId);
+      for (const n of picked) await c.run('INSERT INTO poll_votes (message_id, user_id, choice) VALUES ($1, $2, $3)', messageId, userId, n);
+      return (await withPolls(c, [{ id: messageId, kind: 'poll' } as Message], userId))[0].poll ?? null;
+    }),
+  /** 만든 사람이 마감한다 */
+  close: async (messageId: number, senderId: string) =>
+    (await db.run('UPDATE polls SET closed = 1 WHERE closed = 0 AND message_id IN (SELECT id FROM messages WHERE id = $1 AND sender_id = $2)', messageId, senderId)) === 1,
+  stateFor: async (messageId: number, viewerId: string) => (await withPolls(db, [{ id: messageId, kind: 'poll' } as Message], viewerId))[0].poll ?? null,
+};
+
 const pairKey = (x: string, y: string) => (x < y ? `${x}:${y}` : `${y}:${x}`);
 
 export interface RoomInfo {
@@ -545,6 +595,7 @@ export interface RoomInfo {
   kind: 'direct' | 'group';
   title: string;
   ownerId: string | null;
+  noticeId: number | null;
   members: string[];
   /** 두 사람이 모두 한 번 이상 말했는가 (두 사람 대화방만) */
   canFriend: boolean;
@@ -555,6 +606,7 @@ interface InfoRow {
   kind: 'direct' | 'group';
   title: string;
   owner_id: string | null;
+  notice_id: number | null;
   user_id: string;
   spoke: number;
 }
@@ -567,12 +619,13 @@ function toInfo(rows: InfoRow[]): RoomInfo | null {
     kind: r.kind,
     title: r.title,
     ownerId: r.owner_id,
+    noticeId: r.notice_id,
     members: rows.map((m) => m.user_id),
     canFriend: r.kind === 'direct' && rows.length === 2 && rows.every((m) => !!m.spoke),
   };
 }
 
-const INFO = 'SELECT r.id, r.kind, r.title, r.owner_id, m.user_id, m.spoke FROM rooms r JOIN room_members m ON m.room_id = r.id';
+const INFO = 'SELECT r.id, r.kind, r.title, r.owner_id, r.notice_id, m.user_id, m.spoke FROM rooms r JOIN room_members m ON m.room_id = r.id';
 
 export const getRoomInfo = async (roomId: string, c: Conn = db) => toInfo(await c.all<InfoRow>(`${INFO} WHERE r.id = $1 ORDER BY m.joined_at, m.user_id`, roomId));
 
@@ -587,6 +640,7 @@ interface RoomViewRow {
   kind: 'direct' | 'group';
   title: string;
   owner_id: string | null;
+  notice_id: number | null;
   created_by: string;
   created_at: number;
   last_activity_at: number;
@@ -608,7 +662,7 @@ interface RoomViewRow {
 
 async function roomViews(viewerId: string, roomId: string | null, c: Conn = db): Promise<Room[]> {
   const rows = await c.all<RoomViewRow>(
-    `SELECT r.id, r.kind, r.title, r.owner_id, r.created_by, r.created_at, r.last_activity_at,
+    `SELECT r.id, r.kind, r.title, r.owner_id, r.notice_id, r.created_by, r.created_at, r.last_activity_at,
        me.spoke AS my_spoke, me.muted, peer.spoke AS peer_spoke, peer.read_at AS peer_read,
        u.id AS u_id, u.nickname, u.bio, u.avatar, u.tags, u.status, u.status_until,
        (SELECT COUNT(*) FROM room_members n WHERE n.room_id = r.id) AS members,
@@ -625,6 +679,7 @@ async function roomViews(viewerId: string, roomId: string | null, c: Conn = db):
   if (lastIds.length) {
     for (const m of await c.all<MessageRow>(`SELECT * FROM messages WHERE id IN (${slots(lastIds.length)})`, ...lastIds)) last.set(m.id, toMessage(m));
   }
+  const notices = await noticesOf(c, viewerId, rows.map((r) => r.notice_id).filter((x): x is number => x !== null));
   return rows
     .filter((r) => r.kind === 'group' || r.u_id)
     .map((r) => ({
@@ -634,6 +689,7 @@ async function roomViews(viewerId: string, roomId: string | null, c: Conn = db):
       title: r.title,
       memberCount: r.members,
       ownerId: r.owner_id,
+      notice: (r.notice_id !== null && notices.get(r.notice_id)) || null,
       muted: !!r.muted,
       createdAt: r.created_at,
       lastActivityAt: r.last_activity_at,
@@ -648,6 +704,25 @@ async function roomViews(viewerId: string, roomId: string | null, c: Conn = db):
     .map(({ _hidden, ...room }) => (_hidden && !roomId ? null : room))
     .filter((r): r is Room => r !== null);
 }
+
+/** 공지로 걸린 글들. 지워졌거나 24시간이 지났거나, 보는 사람과 차단한 사이의 글이면 빠진다 */
+async function noticesOf(c: Conn, viewerId: string, ids: number[]): Promise<Map<number, RoomNotice>> {
+  const out = new Map<number, RoomNotice>();
+  if (!ids.length) return out;
+  const rows = await c.all<MessageRow>(
+    `SELECT n.* FROM messages n WHERE n.kind = 'text' AND n.created_at >= $2 AND ${notBlocked('$1', 'n.sender_id')} AND n.id IN (${slots(ids.length, 3)})`,
+    viewerId, Date.now() - TTL_MS, ...ids,
+  );
+  for (const r of rows) out.set(r.id, { id: r.id, senderId: r.sender_id, body: [...(openBody(r) ?? '')].slice(0, NOTICE_MAX).join('') });
+  return out;
+}
+
+export const noticeOf = async (roomId: string, viewerId: string): Promise<RoomNotice | null> => {
+  const id = (await db.get<{ notice_id: number | null }>('SELECT notice_id FROM rooms WHERE id = $1', roomId))?.notice_id;
+  return id ? ((await noticesOf(db, viewerId, [id])).get(id) ?? null) : null;
+};
+
+export const setNotice = (roomId: string, messageId: number | null) => db.run('UPDATE rooms SET notice_id = $1 WHERE id = $2', messageId, roomId);
 
 export const getRoom = async (roomId: string, viewerId: string) => (await roomViews(viewerId, roomId))[0] ?? null;
 
@@ -685,7 +760,7 @@ export async function listMessages(roomId: string, viewerId: string, before?: nu
     ...[viewerId, roomId, Date.now() - TTL_MS, limit + 1, ...(before ? [before] : [])],
   );
   const more = rows.length > limit;
-  return { messages: await withReactions(db, rows.slice(0, limit).reverse().map((r) => toMessage(r))), more };
+  return { messages: await withPolls(db, await withReactions(db, rows.slice(0, limit).reverse().map((r) => toMessage(r))), viewerId), more };
 }
 
 /** 신고에 붙일 최근 대화 */
@@ -702,7 +777,7 @@ export const latestMessages = async (roomId: string, limit: number, senderId?: s
 /** 이 사람이 볼 수 있는 글일 때만 돌려준다. 번호는 차례대로 올라 짐작할 수 있으므로 번호로 찾는 길은 모두 이것을 거친다 */
 export async function getMessageFor(viewerId: string, id: number): Promise<Message | null> {
   const r = await db.get<MessageRow>(`${VISIBLE_SELECT} AND m.id = $2 AND m.created_at >= $3`, viewerId, id, Date.now() - TTL_MS);
-  return r ? toMessage(r) : null;
+  return r ? (await withPolls(db, [toMessage(r)], viewerId))[0] : null;
 }
 
 /** 그 글을 볼 수 있는, 그 방의 사람들 */
@@ -720,6 +795,10 @@ export interface NewMessage {
   clientId?: string | null;
   replyTo?: number | null;
   sec?: number | null;
+  fwd?: boolean;
+  mentions?: string[];
+  /** 투표일 때: 여러 개를 고를 수 있는가, 고를 것이 몇 개인가 */
+  poll?: { multi: boolean; options: number };
 }
 
 /** 이미 받은 메시지를 다시 보낸 것인가 (답이 돌아가기 전에 연결이 끊기면 기기는 같은 번호로 다시 보낸다) */
@@ -734,29 +813,38 @@ export function addMessage(roomId: string, senderId: string, m: NewMessage): Pro
   const spoke = m.kind === 'call' || m.kind === 'system' ? 0 : 1;
   return tx(async (c) => {
     const row = await c.get<{ id: number }>(
-      `INSERT INTO messages (room_id, sender_id, kind, body, file_key, created_at, client_id, reply_to, sec) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       ON CONFLICT DO NOTHING RETURNING id`,
+      `INSERT INTO messages (room_id, sender_id, kind, body, file_key, created_at, client_id, reply_to, sec, fwd, mentions)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING RETURNING id`,
       roomId, senderId, m.kind, keys.seal(m.body, bodyAad(roomId, senderId)), isFile(m.kind) ? keys.hmac('file', m.body) : null, now, m.clientId ?? null, m.replyTo ?? null, m.sec ?? null,
+      m.fwd ? 1 : 0, m.mentions?.length ? JSON.stringify(m.mentions) : null,
     );
     if (!row) return null;
+    if (m.poll) await c.run('INSERT INTO polls (message_id, multi, options) VALUES ($1, $2, $3)', row.id, m.poll.multi ? 1 : 0, m.poll.options);
     await c.run('UPDATE rooms SET last_activity_at = $1 WHERE id = $2', now, roomId);
     // 말했다고 해서 그때까지 온 글을 읽은 것으로 치지 않는다. 끊긴 동안 써 둔 글이 나중에 저절로 올라가기도 한다. 읽음은 msg:read 로만 적는다
     if (spoke) await c.run('UPDATE room_members SET spoke = 1 WHERE room_id = $1 AND user_id = $2', roomId, senderId);
     if (m.replyTo) return toMessage((await c.get<MessageRow>(`${MESSAGE_SELECT} WHERE m.id = $1`, row.id))!);
-    return toMessage({ id: row.id, room_id: roomId, sender_id: senderId, kind: m.kind, body: '', created_at: now, client_id: m.clientId ?? null, reply_to: null, sec: m.sec ?? null }, m.body);
+    const made = toMessage(
+      { id: row.id, room_id: roomId, sender_id: senderId, kind: m.kind, body: '', created_at: now, client_id: m.clientId ?? null, reply_to: null, sec: m.sec ?? null, fwd: m.fwd ? 1 : 0, mentions: m.mentions?.length ? JSON.stringify(m.mentions) : null },
+      m.body,
+    );
+    if (m.poll) made.poll = { multi: m.poll.multi, closed: false, counts: new Array(m.poll.options).fill(0), voters: 0, mine: [] };
+    return made;
   });
 }
 
 export const patchOf = (m: Message): RoomPatch => ({ id: m.roomId, lastMessage: m, lastActivityAt: m.createdAt, expiresAt: m.createdAt + TTL_MS });
 
 /** 보낸 사람이 자기 메시지를 지운다. 지운 메시지의 원래 내용을 돌려준다(파일을 지우게). 지울 수 없으면 null */
-export const eraseMessage = (id: number, senderId: string): Promise<Message | null> =>
+export const eraseMessage = (id: number, senderId: string): Promise<(Message & { wasNotice: boolean }) | null> =>
   tx(async (c) => {
-    const row = await c.get<MessageRow>("SELECT * FROM messages WHERE id = $1 AND sender_id = $2 AND kind IN ('text', 'image', 'voice')", id, senderId);
+    const row = await c.get<MessageRow>("SELECT * FROM messages WHERE id = $1 AND sender_id = $2 AND kind IN ('text', 'image', 'voice', 'poll')", id, senderId);
     if (!row) return null;
-    await c.run("UPDATE messages SET kind = 'deleted', body = '', file_key = NULL, sec = NULL, reply_to = NULL WHERE id = $1", id);
+    await c.run("UPDATE messages SET kind = 'deleted', body = '', file_key = NULL, sec = NULL, reply_to = NULL, mentions = NULL, fwd = 0 WHERE id = $1", id);
     await c.run('DELETE FROM reactions WHERE message_id = $1', id);
-    return toMessage(row);
+    await c.run('DELETE FROM polls WHERE message_id = $1', id);
+    const wasNotice = (await c.run('UPDATE rooms SET notice_id = NULL WHERE notice_id = $1', id)) > 0;
+    return Object.assign(toMessage(row), { wasNotice });
   });
 
 /** 같은 이모티콘을 다시 누르면 취소된다. 한 사람은 메시지마다 하나만 */

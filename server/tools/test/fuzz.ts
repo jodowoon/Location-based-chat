@@ -88,6 +88,11 @@ export async function fuzz(stage: Stage) {
     'admin:words': {},
     'admin:errors': { before: 1 },
     'admin:logs': { before: 1 },
+    'msg:forward': { id: 1, roomIds: [roomId] },
+    'msg:translate': { id: 1, to: 'ko' },
+    'poll:vote': { id: 1, choices: [0] },
+    'poll:close': { id: 1 },
+    'group:notice': { roomId, id: 1 },
   };
   const missing = eventsInCode().filter((e) => !(e in good) && !['disconnect', 'account:delete', 'device:list', 'pin:set', 'pin:undo', 'pin:keep', 'loc:stop', 'admin:stats'].includes(e));
   check('서버가 받는 이벤트를 빠짐없이 두드려 본다', !missing.length, missing);

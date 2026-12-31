@@ -180,3 +180,8 @@ export const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL ?? '';
 /** 플레이스토어용 앱(TWA)과 이 사이트를 잇는 값. deploy/android 참고 */
 export const TWA_PACKAGE = process.env.TWA_PACKAGE ?? '';
 export const TWA_SHA256 = (process.env.TWA_SHA256 ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+
+/** 메시지 번역: deepl | libre | (비우면 끔). translate.ts 참고 */
+export const TRANSLATE_PROVIDER = process.env.NODE_ENV !== 'test' && process.env.TRANSLATE_PROVIDER === 'test' ? '' : (process.env.TRANSLATE_PROVIDER ?? '');
+export const TRANSLATE_KEY = process.env.TRANSLATE_KEY ?? '';
+export const TRANSLATE_URL = process.env.TRANSLATE_URL ?? '';

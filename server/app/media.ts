@@ -51,3 +51,9 @@ export async function saveVoice(dataUrl: unknown): Promise<string> {
 
 /** 신고에 붙일 사진·음성을 따로 복사해 둔다 (원본은 24시간 뒤 지워진다) */
 export const keepForReport = (reportId: string, url: string) => storage.copy(url, `reports/${reportId}/${url.split('/').pop()}`);
+
+/** 전달할 때: 같은 사진·음성을 새 이름으로 하나 더 저장한다. 원본이 사라졌으면 null */
+export function copyChatFile(url: string): Promise<string | null> {
+  const ext = /\.([a-z0-9]{2,4})$/.exec(url)?.[1];
+  return ext ? storage.copy(url, `chat/${secretName()}.${ext}`) : Promise.resolve(null);
+}

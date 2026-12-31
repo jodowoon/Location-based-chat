@@ -3694,3 +3694,333 @@ button.bubble.deleted {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+/* ───────── 대화방: 검색, 공지, 부르기, 전달, 번역, 투표 ───────── */
+
+.find-head {
+  gap: 0;
+}
+
+.find-head input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--v-50);
+  font-size: 16px;
+  outline: 0;
+}
+
+.find-head input:focus {
+  border-color: var(--v-400);
+}
+
+.find-head input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.find-count {
+  flex: none;
+  min-width: 44px;
+  padding: 0 4px 0 8px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.find-head .icon-btn:disabled {
+  opacity: 0.3;
+}
+
+.bubble mark {
+  border-radius: 4px;
+  background: #ffe08a;
+  color: #1e1638;
+}
+
+.msg-body .bubble.found {
+  outline: 2px solid var(--v-400);
+  outline-offset: 2px;
+}
+
+.notice-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.notice-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 6px 12px 6px 16px;
+  text-align: left;
+}
+
+.notice-open svg {
+  flex: none;
+  color: var(--v-500);
+}
+
+.notice-open span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.notice-open b {
+  margin-right: 6px;
+  color: var(--v-600);
+  font-weight: 700;
+}
+
+.call-list {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  scrollbar-width: none;
+}
+
+.call-list button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 40px;
+  padding: 0 14px 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.bubble .at {
+  color: var(--v-600);
+  font-weight: 600;
+}
+
+.msg.mine .bubble .at {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.5);
+  text-underline-offset: 3px;
+}
+
+.bubble .at.me {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--v-100);
+  color: var(--v-700);
+}
+
+.fwd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 4px 3px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.translated {
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--v-300);
+  border-radius: 4px 12px 12px 4px;
+  background: var(--v-50);
+  color: var(--ink);
+  font-size: 14.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.translated small {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.poll {
+  width: min(280px, 100%);
+  min-width: 220px;
+  padding: 13px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--surface);
+}
+
+.msg-body:has(.poll) {
+  max-width: 86%;
+}
+
+.poll-q {
+  display: flex;
+  gap: 8px;
+  margin: 0 2px 10px;
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+.poll-q svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--v-500);
+}
+
+.poll-q b {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.poll ul {
+  display: grid;
+  gap: 6px;
+}
+
+.poll li button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 12px 6px 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  text-align: left;
+}
+
+.poll li button > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--v-100);
+  transition: width 0.25s ease;
+}
+
+.poll li button > i.none {
+  width: 0 !important;
+}
+
+.poll li button > :not(i) {
+  position: relative;
+}
+
+.poll li [aria-pressed='true'] {
+  border-color: var(--v-400);
+}
+
+.poll-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--v-300);
+  border-radius: 50%;
+  color: #fff;
+}
+
+[aria-pressed='true'] > .poll-check {
+  border-color: var(--v-500);
+  background: var(--v-500);
+}
+
+.poll-text {
+  flex: 1;
+  font-size: 14.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.poll li em {
+  flex: none;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-style: normal;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.poll.closed li button {
+  opacity: 0.75;
+}
+
+.poll-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 9px 2px 0;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.poll-option {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.poll-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 40px;
+}
+
+.field small.warn {
+  color: var(--rose);
+}
+
+.forward-what {
+  margin: -4px 0 10px;
+  padding: 8px 12px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--v-50);
+  color: var(--ink-2);
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pick {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid var(--v-300);
+  border-radius: 50%;
+  color: #fff;
+}
+
+.pick.on {
+  border-color: var(--v-500);
+  background: var(--v-500);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poll li button > i {
+    transition: none;
+  }
+}

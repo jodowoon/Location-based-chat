@@ -1,12 +1,23 @@
 import { REACTIONS } from '../../../shared/types';
 import { deleteMessage, react } from '../actions';
-import { IconCopy, IconReply, IconTrash } from '../icons';
+import { IconCopy, IconForward, IconGlobe, IconPin, IconReply, IconTrash } from '../icons';
 import { confirmDialog, toast, useStore, type AnyMessage } from '../store';
 import { copyText } from '../util';
 import Sheet from './Sheet';
 
 /** 메시지를 길게 누르면 나오는 창 */
-export default function MessageSheet({ message: m, onReply, onClose }: { message: AnyMessage; onReply: () => void; onClose: () => void }) {
+interface Props {
+  message: AnyMessage;
+  onReply: () => void;
+  onForward: () => void;
+  /** 번역을 쓸 수 있을 때만 */
+  onTranslate?: () => void;
+  /** 단체방의 방장일 때만 */
+  onNotice?: () => void;
+  onClose: () => void;
+}
+
+export default function MessageSheet({ message: m, onReply, onForward, onTranslate, onNotice, onClose }: Props) {
   const meId = useStore((s) => s.me?.id);
   const mine = m.senderId === meId;
   const act = (job: () => void) => () => {
@@ -24,12 +35,29 @@ export default function MessageSheet({ message: m, onReply, onClose }: { message
         ))}
       </div>
       <div className="sheet-menu">
-        <button onClick={act(onReply)}>
-          <IconReply size={21} /> 답장
-        </button>
+        {m.kind !== 'poll' && (
+          <button onClick={act(onReply)}>
+            <IconReply size={21} /> 답장
+          </button>
+        )}
         {m.kind === 'text' && (
           <button onClick={act(async () => toast((await copyText(m.body)) ? '복사했어요' : '복사하지 못했어요'))}>
             <IconCopy size={21} /> 복사
+          </button>
+        )}
+        {m.kind !== 'poll' && (
+          <button onClick={act(onForward)}>
+            <IconForward size={21} /> 전달
+          </button>
+        )}
+        {m.kind === 'text' && onTranslate && (
+          <button onClick={act(onTranslate)}>
+            <IconGlobe size={21} /> 번역
+          </button>
+        )}
+        {m.kind === 'text' && onNotice && (
+          <button onClick={act(onNotice)}>
+            <IconPin size={21} /> 공지로 걸기
           </button>
         )}
         {mine && (

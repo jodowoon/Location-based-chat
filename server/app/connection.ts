@@ -3,6 +3,7 @@ import { CALL_RELAY_ONLY, MAP_TILES, MAX_SOCKETS_PER_USER, TTL_MS, WORKER_SLOT }
 import * as db from '../db';
 import * as presence from '../presence';
 import * as push from '../push';
+import * as translate from '../translate';
 import type { InitPayload, Me } from '../../shared/types';
 import { dropCaches, enqueue, handle, hasLocalSocket, io, loadCaches, localSockets, notifyPeers, refused, sessionRoom, userRoom, type S } from './io';
 import { tokenOf } from './guard';
@@ -31,6 +32,7 @@ async function buildInit(uid: string, gated: boolean): Promise<InitPayload> {
     relayOnly: CALL_RELAY_ONLY,
     pushKey: push.publicKey,
     mapTiles: MAP_TILES,
+    translate: translate.enabled,
     ringing: null,
   };
   if (gated) return base;

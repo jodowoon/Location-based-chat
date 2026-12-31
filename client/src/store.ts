@@ -88,6 +88,8 @@ interface State {
   pushKey: string;
   pushState: PushState;
   mapTiles: MapTiles | null;
+  /** 번역을 쓸 수 있다 */
+  canTranslate: boolean;
   theme: Theme;
   /** 이용이 제한된 계정으로 들어오려 했다 */
   suspended: Suspended | null;
@@ -171,6 +173,7 @@ export const useStore = create<State>()(() => ({
   pushKey: '',
   pushState: 'off',
   mapTiles: null,
+  canTranslate: false,
   theme: savedTheme(),
   suspended: null,
   rooms: {},
@@ -304,6 +307,7 @@ export function applyInit(p: InitPayload) {
     relayOnly: p.relayOnly,
     pushKey: p.pushKey,
     mapTiles: p.mapTiles,
+    canTranslate: p.translate,
     suspended: null,
     rooms,
     // 다시 접속했을 때 사라진 방의 대화는 버린다
@@ -384,6 +388,14 @@ export function addMessage(m: Message) {
 
 export function dropUnsent(clientId: string) {
   set((s) => ({ unsent: s.unsent.filter((m) => m.clientId !== clientId) }));
+}
+
+/** 투표의 표가 바뀌었다. 다른 사람이 투표한 소식에는 내 표가 실려 오지 않으므로 내 것은 그대로 둔다 */
+export function patchPoll(roomId: string, id: number, poll: Partial<NonNullable<Message['poll']>>) {
+  set((s) => {
+    const cur = s.messages[roomId];
+    return cur ? { messages: { ...s.messages, [roomId]: cur.map((m) => (m.id === id && m.poll ? { ...m, poll: { ...m.poll, ...poll } } : m)) } } : s;
+  });
 }
 
 export function patchMessage(roomId: string, id: number, patch: Partial<Message>) {

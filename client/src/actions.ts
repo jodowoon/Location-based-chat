@@ -1,5 +1,5 @@
 // 사용자가 누른 동작들. 실패하면 이유를 알림 띠로 보여 준다.
-import type { InitPayload, Me, NotifyPrefs, PublicUser, ReplyRef, ReportReason, Room, Visibility } from '../../shared/types';
+import type { InitPayload, Me, Message, NotifyPrefs, PublicUser, ReplyRef, ReportReason, Room, Visibility } from '../../shared/types';
 import * as st from './store';
 import { toast, useStore } from './store';
 import { enqueue } from './outbox';
@@ -96,7 +96,64 @@ export function enterRoom(roomId: string) {
   loadHistory(roomId);
 }
 
-export const sendMessage = (roomId: string, body: string, replyTo?: ReplyRef) => enqueue(roomId, { kind: 'text', body, replyTo });
+export const sendMessage = (roomId: string, body: string, replyTo?: ReplyRef, mentions?: string[]) =>
+  enqueue(roomId, { kind: 'text', body, replyTo, ...(mentions?.length ? { mentions } : {}) });
+
+/** 다른 대화방으로 전달한다 */
+export async function forwardMessage(id: number, roomIds: string[]): Promise<boolean> {
+  try {
+    const { sent } = await ask<{ sent: { message: Message; room: Room }[] }>('msg:forward', { id, roomIds }, 40_000);
+    for (const { message, room } of sent) {
+      st.upsertRoom(room);
+      st.addMessage(message);
+    }
+    toast(sent.length > 1 ? `${sent.length}곳에 전달했어요` : '전달했어요');
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+}
+
+export async function createPoll(roomId: string, q: string, options: string[], multi: boolean): Promise<boolean> {
+  try {
+    const { message, room } = await ask<{ message: Message; room: Room }>('msg:send', { roomId, kind: 'poll', q, options, multi });
+    st.upsertRoom(room);
+    st.addMessage(message);
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+}
+
+export async function votePoll(id: number, choices: number[]) {
+  try {
+    await ask('poll:vote', { id, choices });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export async function closePoll(id: number) {
+  try {
+    await ask('poll:close', { id });
+  } catch (e) {
+    fail(e);
+  }
+}
+
+/** 공지로 건다. id 를 비우면 내린다 */
+export async function setNotice(roomId: string, id: number | null) {
+  try {
+    await ask('group:notice', { roomId, id });
+    toast(id === null ? '공지를 내렸어요' : '공지로 걸었어요');
+  } catch (e) {
+    fail(e);
+  }
+}
+
+export const translateMessage = async (id: number, to: string) => (await ask<{ text: string }>('msg:translate', { id, to }, 12_000)).text;
 
 /** 사진을 줄여서 보낸다. 보내는 동안에는 기기에 있는 사진을 흐리게 미리 보여 준다 */
 export async function sendPhoto(roomId: string, file: File, replyTo?: ReplyRef) {

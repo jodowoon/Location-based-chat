@@ -60,7 +60,7 @@ const newClientId = () => {
   return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 };
 
-export function enqueue(roomId: string, m: Pick<Message, 'kind' | 'body' | 'sec' | 'replyTo'>) {
+export function enqueue(roomId: string, m: Pick<Message, 'kind' | 'body' | 'sec' | 'replyTo' | 'mentions'>) {
   const me = useStore.getState().me;
   if (!me) return;
   const item: Unsent = { ...m, id: --tempId, roomId, senderId: me.id, createdAt: st.serverNow(), clientId: newClientId(), state: 'sending' };
@@ -84,7 +84,7 @@ export async function flush() {
       try {
         const { message, room } = await ask<{ message: Message; room: Room }>(
           'msg:send',
-          { roomId: m.roomId, clientId: m.clientId, replyTo: m.replyTo?.id, ...(file ? { kind: m.kind, data: m.body, sec: m.sec } : { body: m.body }) },
+          { roomId: m.roomId, clientId: m.clientId, replyTo: m.replyTo?.id, ...(file ? { kind: m.kind, data: m.body, sec: m.sec } : { body: m.body, mentions: m.mentions }) },
           file ? 40_000 : 8000,
         );
         if (file) keepMedia(message.body, m.body);

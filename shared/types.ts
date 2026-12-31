@@ -42,9 +42,29 @@ export interface Me extends PublicUser {
 
 /**
  * text: 글, image: 사진(body 는 주소), voice: 음성 메시지(body 는 주소, sec 는 길이),
- * call: 통화 기록(body 는 CallLog 를 JSON 으로 적은 것), system: 들어옴·나감 안내, deleted: 보낸 사람이 지운 메시지
+ * call: 통화 기록(body 는 CallLog 를 JSON 으로 적은 것), system: 들어옴·나감 안내, deleted: 보낸 사람이 지운 메시지,
+ * poll: 단체방 투표(body 는 PollBody 를 JSON 으로 적은 것)
  */
-export type MessageKind = 'text' | 'image' | 'voice' | 'call' | 'system' | 'deleted';
+export type MessageKind = 'text' | 'image' | 'voice' | 'call' | 'system' | 'deleted' | 'poll';
+
+/** 투표의 질문과 고를 것들 */
+export interface PollBody {
+  q: string;
+  options: string[];
+}
+
+/** 투표가 지금 어떻게 되어 있는지. 누가 무엇을 골랐는지는 알려 주지 않는다 */
+export interface PollState {
+  /** 여러 개를 고를 수 있다 */
+  multi: boolean;
+  closed: boolean;
+  /** 고를 것마다 받은 표 */
+  counts: number[];
+  /** 투표한 사람 수 */
+  voters: number;
+  /** 내가 고른 것 */
+  mine: number[];
+}
 
 export interface CallLog {
   kind: CallKind;
@@ -68,6 +88,18 @@ export interface Message {
   replyTo?: ReplyRef;
   /** 공감: 이모티콘 → 누른 사람들 */
   reactions?: Record<string, string[]>;
+  /** 다른 대화에서 전달해 온 메시지 */
+  fwd?: boolean;
+  /** 단체방에서 @ 로 부른 사람들 */
+  mentions?: string[];
+  poll?: PollState;
+}
+
+/** 단체방 맨 위에 걸어 둔 공지 */
+export interface RoomNotice {
+  id: number;
+  senderId: string;
+  body: string;
 }
 
 /** 답장이 가리키는 원래 메시지 */
@@ -90,6 +122,8 @@ export interface Room {
   memberCount: number;
   /** 단체방을 만든(또는 넘겨받은) 사람 */
   ownerId: string | null;
+  /** 방장이 걸어 둔 공지. 그 글이 지워지거나 24시간이 지나면 함께 사라진다 */
+  notice: RoomNotice | null;
   /** 이 대화방의 알림을 껐는가 (나에게만 적용) */
   muted: boolean;
   createdAt: number;
@@ -171,6 +205,8 @@ export interface InitPayload {
   /** 푸시 알림 구독에 쓰는 서버 공개 열쇠 */
   pushKey: string;
   mapTiles: MapTiles;
+  /** 번역을 쓸 수 있다 (서버에 번역 서비스가 이어져 있다) */
+  translate: boolean;
   /** 걸려 온 채 아직 울리고 있는 전화 (푸시 알림을 눌러 들어왔을 때 바로 받을 수 있게) */
   ringing: { callId: string; from: PublicUser; kind: CallKind } | null;
 }
@@ -239,6 +275,32 @@ export const GROUP_RADIUS_M = 3000;
 export const NEARBY_RADIUS_M = 5000;
 /** 한 번에 불러오는 지난 대화 수 */
 export const HISTORY_PAGE = 60;
+
+/** 투표: 질문과 고를 것의 길이, 고를 것의 수 */
+export const POLL_Q_MAX = 60;
+export const POLL_OPTION_MAX = 30;
+export const POLL_MAX_OPTIONS = 6;
+/** 한 메시지에서 부를 수 있는 사람 수 */
+export const MENTION_MAX = 10;
+/** 한 번에 전달할 수 있는 대화방 수 */
+export const FORWARD_MAX = 5;
+/** 공지로 보여 주는 글의 길이 */
+export const NOTICE_MAX = 120;
+/** 번역해 받을 수 있는 말 */
+export const TRANSLATE_LANGS = {
+  ko: '한국어', en: 'English', ja: '日本語', zh: '中文', vi: 'Tiếng Việt', th: 'ไทย', id: 'Bahasa Indonesia',
+  ru: 'Русский', es: 'Español', fr: 'Français', de: 'Deutsch', mn: 'Монгол', uz: 'Oʻzbekcha', ne: 'नेपाली',
+} as const;
+export type TranslateLang = keyof typeof TRANSLATE_LANGS;
+
+export function parsePoll(body: string): PollBody | null {
+  try {
+    const p = JSON.parse(body);
+    return typeof p?.q === 'string' && Array.isArray(p.options) && p.options.every((o: unknown) => typeof o === 'string') ? p : null;
+  } catch {
+    return null;
+  }
+}
 
 export const REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🙏'] as const;
 

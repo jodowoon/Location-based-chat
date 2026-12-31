@@ -1,5 +1,5 @@
 import type { CallLog, Message, PublicUser, Room } from '../../shared/types';
-import { PHOTO_MAX_BYTES } from '../../shared/types';
+import { PHOTO_MAX_BYTES, parsePoll } from '../../shared/types';
 
 export const chars = (s: string) => [...s].length;
 
@@ -112,6 +112,7 @@ export function previewOf(m: Pick<Message, 'kind' | 'body'>, mine: boolean): str
   if (m.kind === 'image') return '사진';
   if (m.kind === 'voice') return '음성 메시지';
   if (m.kind === 'deleted') return '삭제된 메시지예요';
+  if (m.kind === 'poll') return `투표: ${parsePoll(m.body)?.q ?? ''}`;
   if (m.kind === 'call') {
     const c = parseCall(m.body);
     return c ? callText(c, mine) : '통화';
@@ -177,4 +178,41 @@ export async function copyText(text: string): Promise<boolean> {
     el.remove();
     return ok;
   }
+}
+
+export interface Part {
+  text: string;
+  href?: string;
+  /** @ 로 부른 이름. me: 나를 불렀다 */
+  mention?: 'me' | 'other';
+  /** 검색어와 맞는 자리 */
+  hit?: boolean;
+}
+
+function cut(parts: Part[], needle: string, mark: Partial<Part>, fold: boolean): Part[] {
+  if (!needle) return parts;
+  const n = fold ? needle.toLowerCase() : needle;
+  return parts.flatMap((p) => {
+    if (p.mention) return [p];
+    const hay = fold ? p.text.toLowerCase() : p.text;
+    // 소문자로 바꾸면 길이가 달라지는 글자가 있으면 자리가 어긋난다. 그때는 표시하지 않는다
+    if (hay.length !== p.text.length) return [p];
+    const out: Part[] = [];
+    let at = 0;
+    for (let i = hay.indexOf(n); i >= 0; i = hay.indexOf(n, at)) {
+      if (i > at) out.push({ ...p, text: p.text.slice(at, i) });
+      out.push({ ...p, ...mark, text: p.text.slice(i, i + n.length) });
+      at = i + n.length;
+    }
+    if (at < p.text.length) out.push({ ...p, text: p.text.slice(at) });
+    return out;
+  });
+}
+
+/** 글을 링크, 부른 이름, 검색어에 맞는 자리로 나눈다 */
+export function richParts(text: string, mentions: { name: string; me: boolean }[], find: string): Part[] {
+  let parts: Part[] = linkParts(text);
+  // 긴 이름부터 — '@가온누리' 를 '@가온' 으로 잘라 표시하지 않게
+  for (const m of [...mentions].sort((a, b) => b.name.length - a.name.length)) parts = cut(parts, `@${m.name}`, { mention: m.me ? 'me' : 'other' }, false);
+  return cut(parts, find.trim(), { hit: true }, true);
 }

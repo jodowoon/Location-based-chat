@@ -1,5 +1,5 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { MESSAGE_MAX, type ReplyRef } from '../../../shared/types';
+import { MENTION_MAX, MESSAGE_MAX, TRANSLATE_LANGS, parsePoll, type GroupMember, type ReplyRef } from '../../../shared/types';
 import {
   acceptFriend,
   blockUser,
@@ -12,23 +12,45 @@ import {
   sendMessage,
   sendPhoto,
   sendVoice,
+  setNotice,
+  translateMessage,
 } from '../actions';
 import { startCall } from '../call';
 import Avatar from '../components/Avatar';
+import ForwardSheet from '../components/ForwardSheet';
 import MembersSheet from '../components/MembersSheet';
 import MessageSheet from '../components/MessageSheet';
+import Poll from '../components/Poll';
+import PollSheet from '../components/PollSheet';
 import { Recorder, VoiceBubble } from '../components/Voice';
 import { useBack } from '../back';
 import { retryMedia, useMedia } from '../media';
 import { retry } from '../outbox';
 import { canRecord } from '../voice';
-import { IconAlert, IconBack, IconBellOff, IconClose, IconImage, IconLock, IconMic, IconMore, IconPhone, IconSend, IconSmile, IconUserPlus, IconVideo } from '../icons';
+import {
+  IconAlert, IconBack, IconBellOff, IconClose, IconDown, IconForward, IconImage, IconLock, IconMic, IconMore, IconPhone, IconPin, IconSearch, IconSend, IconSmile, IconUp,
+  IconUserPlus, IconVideo,
+} from '../icons';
+import { getLang } from '../lang';
 import { closeRoomAlerts } from '../push';
-import { loadOlder, send } from '../socket';
-import { closeRoom, confirmDialog, dropUnsent, friendStateOf, openPhoto, openProfile, openReport, openSheet, patchRoom, serverNow, useStore, type AnyMessage } from '../store';
-import { callText, emojiOnly, faceOf, fmtDay, fmtTime, linkParts, nameOf, parseCall, previewOf } from '../util';
+import { ask, loadAll, loadOlder, send } from '../socket';
+import { closeRoom, confirmDialog, dropUnsent, friendStateOf, openPhoto, openProfile, openReport, openSheet, patchRoom, serverNow, toast, useStore, type AnyMessage } from '../store';
+import { callText, emojiOnly, faceOf, fmtDay, fmtTime, nameOf, parseCall, previewOf, richParts } from '../util';
 
 const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+
+/** 그 글이 있는 곳으로 가서 잠깐 밝힌다. 화면에 없으면 false */
+function showMessage(id: number): boolean {
+  const el = document.getElementById(`m${id}`);
+  if (!el) return false;
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  el.classList.remove('flash');
+  requestAnimationFrame(() => el.classList.add('flash'));
+  return true;
+}
+
+/** 번역한 글. wait: 받는 중 */
+type Translated = Record<number, { text?: string; wait?: boolean }>;
 
 const EMOJI = [...'😀😂🥹😊😍🥰😘😎🤔😅😭😡🥺😴🤗🙏👍👏🙌👋💪🫶❤️💜🔥✨🎉☕🍺🍜🌙'.matchAll(/\p{Extended_Pictographic}\uFE0F?/gu)].map((m) => m[0]);
 
@@ -42,7 +64,9 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
   const connected = useStore((s) => s.connected);
   const membersOpen = useStore((s) => s.sheet === 'members');
   const meId = useStore((s) => s.me?.id);
+  const canTranslate = useStore((s) => s.canTranslate);
   const peerId = room?.peer?.id;
+  const group = room?.kind === 'group';
   const online = useStore((s) => !!peerId && !!s.online[peerId]);
   const friendState = useStore((s) => (peerId ? friendStateOf(s, peerId) : 'none'));
   const canCall = useStore((s) => !!peerId && (!!room?.canFriend || !!s.friends[peerId]));
@@ -56,6 +80,18 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
   const [picked, setPicked] = useState<AnyMessage | null>(null);
   const [reply, setReply] = useState<ReplyRef | null>(null);
   const [recording, setRecording] = useState(false);
+  const [forward, setForward] = useState<AnyMessage | null>(null);
+  const [pollOpen, setPollOpen] = useState(false);
+  const [translated, setTranslated] = useState<Translated>({});
+  // 대화 검색
+  const [finding, setFinding] = useState(false);
+  const [find, setFind] = useState('');
+  const [findAt, setFindAt] = useState(0);
+  const [findLoading, setFindLoading] = useState(false);
+  // 부르기(@): 단체방에 있는 사람들, 지금 고르는 중인 낱말, 이 글에서 부른 사람들
+  const [members, setMembers] = useState<GroupMember[] | null>(null);
+  const [calling, setCalling] = useState<string | null>(null);
+  const called = useRef(new Map<string, string>());
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -100,7 +136,38 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
     return () => watch.disconnect();
   }, [shown]);
 
+  // 검색어에 맞는 글들 (오래된 것부터). 가장 최근 것에서 시작해 위로 올라간다
+  const q = find.trim().toLowerCase();
+  const hits = useMemo(
+    () =>
+      q
+        ? (landed ?? []).filter((m) => (m.kind === 'text' && m.body.toLowerCase().includes(q)) || (m.kind === 'poll' && (parsePoll(m.body)?.q ?? '').toLowerCase().includes(q))).map((m) => m.id)
+        : [],
+    [landed, q],
+  );
+  const hitId = hits.length ? hits[Math.min(hits.length - 1, Math.max(0, hits.length - 1 - findAt))] : undefined;
+  useEffect(() => {
+    if (hitId !== undefined) {
+      stick.current = false;
+      showMessage(hitId);
+    }
+  }, [hitId]);
+  const closeFind = () => {
+    setFinding(false);
+    setFind('');
+    setFindAt(0);
+  };
+  const openFind = async () => {
+    setFinding(true);
+    setFindLoading(true);
+    await loadAll(roomId); // 서버에는 잠긴 글만 있어, 이 기기에 받아 둔 대화에서 찾는다
+    setFindLoading(false);
+  };
+
   useBack(menu, () => setMenu(false));
+  useBack(finding, closeFind);
+  useBack(!!forward, () => setForward(null));
+  useBack(pollOpen, () => setPollOpen(false));
   useBack(emoji, () => setEmoji(false));
   useBack(recording, () => setRecording(false));
   useBack(!!picked, () => setPicked(null));
@@ -120,8 +187,9 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
 
   if (!room) return null;
   const peer = room.peer;
-  const group = room.kind === 'group';
   const title = nameOf(room);
+  const owner = group && room.ownerId === meId;
+  const notice = room.notice;
   /** 말한 사람. 단체방에서 이미 나간 사람은 이름을 모를 수 있다 */
   const person = (id: string) => (peer?.id === id ? peer : people[id]);
   const label = (id: string) => (id === meId ? '나' : (person(id)?.nickname ?? '나간 사람'));
@@ -142,8 +210,51 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
     setText('');
     setEmoji(false);
     if (inputRef.current) inputRef.current.style.height = 'auto';
-    sendMessage(roomId, body, takeReply());
+    const mentions = [...called.current].filter(([name]) => body.includes(`@${name}`)).map(([, id]) => id).slice(0, MENTION_MAX);
+    called.current.clear();
+    setCalling(null);
+    sendMessage(roomId, body, takeReply(), mentions);
     inputRef.current?.focus();
+  };
+
+  /** 커서 앞의 '@낱말' 을 찾는다 */
+  const watchCall = (value: string, caret: number) => {
+    if (!group) return;
+    const hit = /(?:^|\s)@([^\s@]{0,12})$/.exec(value.slice(0, caret));
+    setCalling(hit ? hit[1] : null);
+    if (hit && !members) ask<{ members: GroupMember[] }>('group:members', { roomId }).then((r) => setMembers(r.members), () => undefined);
+  };
+  const pickCall = (m: GroupMember) => {
+    const el = inputRef.current;
+    const caret = el?.selectionStart ?? text.length;
+    const head = text.slice(0, caret).replace(/@[^\s@]*$/, `@${m.nickname} `);
+    called.current.set(m.nickname, m.id);
+    setCalling(null);
+    onInput(head + text.slice(caret));
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(head.length, head.length);
+    });
+  };
+  const callList = calling === null ? [] : (members ?? []).filter((m) => m.id !== meId && m.nickname.toLowerCase().startsWith(calling.toLowerCase())).slice(0, 6);
+
+  const jumpTo = async (id: number) => {
+    stick.current = false;
+    if (showMessage(id)) return;
+    await loadAll(roomId);
+    requestAnimationFrame(() => showMessage(id) || toast('지금은 볼 수 없는 메시지예요'));
+  };
+
+  const translate = async (m: AnyMessage) => {
+    const to = getLang();
+    setTranslated((t) => ({ ...t, [m.id]: { wait: true } }));
+    try {
+      const out = await translateMessage(m.id, to);
+      setTranslated((t) => ({ ...t, [m.id]: { text: out } }));
+    } catch (e) {
+      setTranslated(({ [m.id]: _gone, ...rest }) => rest);
+      toast((e as Error).message, 'error');
+    }
   };
 
   const onInput = (value: string) => {
@@ -168,7 +279,36 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
 
   return (
     <section className="room" aria-label={group ? `${title} 대화방` : `${title}님과의 대화`}>
-      <header className="room-head">
+      {finding && (
+        <header className="room-head find-head">
+          <button className="icon-btn" aria-label="검색 닫기" onClick={closeFind}>
+            <IconBack />
+          </button>
+          <input
+            autoFocus
+            type="search"
+            value={find}
+            placeholder="이 대화방에서 찾기"
+            aria-label="대화 검색"
+            enterKeyHint="search"
+            onChange={(e) => {
+              setFind(e.target.value);
+              setFindAt(0);
+            }}
+            onKeyDown={(e) => e.key === 'Enter' && hits.length > 0 && setFindAt((n) => (n + 1) % hits.length)}
+          />
+          <span className="find-count" aria-live="polite">
+            {findLoading ? '불러오는 중' : !q ? '' : hits.length ? `${Math.min(findAt, hits.length - 1) + 1}/${hits.length}` : '없어요'}
+          </span>
+          <button className="icon-btn" aria-label="이전 결과" disabled={findAt >= hits.length - 1} onClick={() => setFindAt((n) => n + 1)}>
+            <IconUp size={22} />
+          </button>
+          <button className="icon-btn" aria-label="다음 결과" disabled={findAt <= 0 || !hits.length} onClick={() => setFindAt((n) => n - 1)}>
+            <IconDown size={22} />
+          </button>
+        </header>
+      )}
+      <header className="room-head" hidden={finding}>
         <button className="icon-btn" aria-label="뒤로" onClick={closeRoom}>
           <IconBack />
         </button>
@@ -209,16 +349,36 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
               >
                 {room.muted ? '알림 켜기' : '알림 끄기'}
               </button>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
+                  void openFind();
+                }}
+              >
+                대화 검색
+              </button>
               {group && (
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    setMenu(false);
-                    openSheet('members');
-                  }}
-                >
-                  들어와 있는 사람
-                </button>
+                <>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setMenu(false);
+                      setPollOpen(true);
+                    }}
+                  >
+                    투표 만들기
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setMenu(false);
+                      openSheet('members');
+                    }}
+                  >
+                    들어와 있는 사람
+                  </button>
+                </>
               )}
               <button
                 role="menuitem"
@@ -268,6 +428,27 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           </>
         )}
       </header>
+
+      {notice && (
+        <div className="notice-bar">
+          <button className="notice-open" onClick={() => void jumpTo(notice.id)}>
+            <IconPin size={17} />
+            <span>
+              <b>공지</b>
+              {notice.body}
+            </span>
+          </button>
+          {owner && (
+            <button
+              className="icon-btn"
+              aria-label="공지 내리기"
+              onClick={() => confirmDialog({ title: '공지를 내릴까요?', body: '글은 대화에 그대로 남아요.', confirmLabel: '내리기', onConfirm: () => setNotice(roomId, null) })}
+            >
+              <IconClose size={18} />
+            </button>
+          )}
+        </div>
+      )}
 
       {peer && friendState !== 'friends' && (
         <div className={`friend-bar${room.canFriend ? ' open' : ''}`}>
@@ -381,6 +562,10 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
                   from={label(m.senderId)}
                   replyName={m.replyTo ? label(m.replyTo.senderId) : ''}
                   replyHidden={!!m.replyTo && blocked.some((u) => u.id === m.replyTo!.senderId)}
+                  find={q}
+                  focused={m.id === hitId}
+                  calls={(m.mentions ?? []).map((id) => `${id === meId ? '!' : ''}${id === meId ? (useStore.getState().me?.nickname ?? '') : (person(id)?.nickname ?? '')}`).join('\n')}
+                  tr={translated[m.id]}
                   onPick={setPicked}
                   onLoad={toBottom}
                 />
@@ -433,6 +618,18 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           ))}
         </div>
       )}
+      {callList.length > 0 && (
+        <ul className="call-list" aria-label="부를 사람">
+          {callList.map((m) => (
+            <li key={m.id}>
+              <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => pickCall(m)}>
+                <Avatar user={m} size={28} />
+                {m.nickname}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       {reply && (
         <div className="reply-bar">
           <span>
@@ -479,7 +676,10 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
           placeholder="메시지 보내기"
           aria-label="메시지"
           enterKeyHint={coarse ? 'enter' : 'send'}
-          onChange={(e) => onInput(e.target.value)}
+          onChange={(e) => {
+            onInput(e.target.value);
+            watchCall(e.target.value, e.target.selectionStart);
+          }}
           onKeyDown={(e) => {
             // 컴퓨터에서는 Enter 로 보내고, 휴대폰에서는 줄바꿈 (한글 조합 중에는 보내지 않는다)
             if (e.key === 'Enter' && !e.shiftKey && !coarse && !e.nativeEvent.isComposing) {
@@ -516,8 +716,13 @@ export default function ChatRoom({ roomId }: { roomId: string }) {
             setReply({ id: picked.id, senderId: picked.senderId, kind: picked.kind, body: picked.body });
             inputRef.current?.focus();
           }}
+          onForward={() => setForward(picked)}
+          onTranslate={canTranslate ? () => void translate(picked) : undefined}
+          onNotice={owner ? () => void setNotice(roomId, picked.id) : undefined}
         />
       )}
+      {forward && <ForwardSheet message={forward} onClose={() => setForward(null)} />}
+      {pollOpen && <PollSheet roomId={roomId} onClose={() => setPollOpen(false)} />}
     </section>
   );
 }
@@ -529,13 +734,20 @@ interface BodyProps {
   from: string;
   replyName: string;
   replyHidden: boolean;
+  /** 검색어 */
+  find: string;
+  /** 지금 보고 있는 검색 결과다 */
+  focused: boolean;
+  /** 이 글에서 부른 이름들 (줄마다 하나, 나를 부른 것은 ! 로 시작) */
+  calls: string;
+  tr: Translated[number] | undefined;
   onPick: (m: AnyMessage) => void;
   onLoad: () => void;
 }
 
 /** 말풍선 하나. 길게 누르거나(휴대폰) 오른쪽 단추를 누르면(컴퓨터) 메뉴가 나온다 */
 const Body = memo(
-  function Body({ m, mine, meId, from, replyName, replyHidden, onPick, onLoad }: BodyProps) {
+  function Body({ m, mine, meId, from, replyName, replyHidden, find, focused, calls, tr, onPick, onLoad }: BodyProps) {
     const timer = useRef(0);
     const held = useRef(false);
     const pickable = !m.state && m.kind !== 'deleted';
@@ -548,13 +760,8 @@ const Body = memo(
     useEffect(() => cancel, []);
 
     const r = m.replyTo;
-    const goTo = () => {
-      const el = r && document.getElementById(`m${r.id}`);
-      if (!el) return;
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      el.classList.remove('flash');
-      requestAnimationFrame(() => el.classList.add('flash'));
-    };
+    const goTo = () => r && showMessage(r.id);
+    const names = calls ? calls.split('\n').filter((n) => n.replace('!', '')).map((n) => ({ name: n.replace(/^!/, ''), me: n.startsWith('!') })) : [];
 
     return (
       <div
@@ -588,23 +795,41 @@ const Body = memo(
             <span>{replyHidden ? '볼 수 없는 메시지예요' : previewOf(r, r.senderId === meId)}</span>
           </button>
         )}
-        {m.kind === 'image' ? (
+        {m.fwd && (
+          <span className="fwd">
+            <IconForward size={12} /> 전달된 메시지
+          </span>
+        )}
+        {m.kind === 'poll' ? (
+          <Poll m={m} mine={mine} />
+        ) : m.kind === 'image' ? (
           <Photo url={m.body} alt={mine ? '내가 보낸 사진' : `${from}님이 보낸 사진`} onLoad={onLoad} />
         ) : m.kind === 'voice' ? (
           <VoiceBubble url={m.body} sec={m.sec ?? 1} mine={mine} />
         ) : m.kind === 'deleted' ? (
           <p className="bubble deleted">삭제된 메시지예요</p>
         ) : (
-          <p className={`bubble${emojiOnly(m.body) ? ' big' : ''}`}>
-            {linkParts(m.body).map((x, i) =>
-              x.href ? (
+          <p className={`bubble${emojiOnly(m.body) ? ' big' : ''}${focused ? ' found' : ''}`}>
+            {richParts(m.body, names, find).map((x, i) => {
+              const inner = x.hit ? <mark key={i}>{x.text}</mark> : x.text;
+              return x.href ? (
                 <a key={i} href={x.href} target="_blank" rel="noopener noreferrer nofollow" draggable={false}>
-                  {x.text}
+                  {inner}
                 </a>
+              ) : x.mention ? (
+                <b key={i} className={`at${x.mention === 'me' ? ' me' : ''}`}>
+                  {x.text}
+                </b>
               ) : (
-                x.text
-              ),
-            )}
+                inner
+              );
+            })}
+          </p>
+        )}
+        {tr && (
+          <p className="translated" lang={getLang()}>
+            <small>{TRANSLATE_LANGS[getLang()]} 번역</small>
+            {tr.wait ? '번역하는 중이에요' : tr.text}
           </p>
         )}
         {m.reactions && Object.keys(m.reactions).length > 0 && (
@@ -625,7 +850,9 @@ const Body = memo(
       </div>
     );
   },
-  (a, b) => a.m === b.m && a.meId === b.meId && a.from === b.from && a.replyName === b.replyName && a.replyHidden === b.replyHidden,
+  (a, b) =>
+    a.m === b.m && a.meId === b.meId && a.from === b.from && a.replyName === b.replyName && a.replyHidden === b.replyHidden &&
+    a.find === b.find && a.focused === b.focused && a.calls === b.calls && a.tr === b.tr,
 );
 
 function Photo({ url, alt, onLoad }: { url: string; alt: string; onLoad: () => void }) {

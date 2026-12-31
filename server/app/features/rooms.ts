@@ -3,17 +3,37 @@ import * as db from '../../db';
 import * as moderation from '../../moderation';
 import * as push from '../../push';
 import * as storage from '../../storage';
-import { HISTORY_PAGE, MESSAGE_MAX, REACTIONS, VOICE_MAX_SEC } from '../../../shared/types';
-import type { Message } from '../../../shared/types';
+import * as translate from '../../translate';
+import {
+  FORWARD_MAX, HISTORY_PAGE, MENTION_MAX, MESSAGE_MAX, POLL_MAX_OPTIONS, POLL_OPTION_MAX, POLL_Q_MAX, REACTIONS, TRANSLATE_LANGS, VOICE_MAX_SEC, parsePoll,
+} from '../../../shared/types';
+import type { Message, TranslateLang } from '../../../shared/types';
 import { audience, counters, emitTo, handle, hiddenOf, io, limit, listen, peerOf, requireRoom, requireUser, toUser, tooFast, userRoom, type S } from '../io';
-import { saveChatPhoto, saveVoice } from '../media';
+import { copyChatFile, saveChatPhoto, saveVoice } from '../media';
 import { AppError, chars, newId } from '../validate';
 import { iconOf } from './calls';
 import { leaveGroup } from './groups';
 
 /** 알림과 답장에 보일 한 줄 */
 const summary = (m: Message) =>
-  m.kind === 'image' ? '사진을 보냈어요' : m.kind === 'voice' ? '음성 메시지를 보냈어요' : chars(m.body) > 80 ? `${[...m.body].slice(0, 80).join('')}…` : m.body;
+  m.kind === 'image' ? '사진을 보냈어요'
+  : m.kind === 'voice' ? '음성 메시지를 보냈어요'
+  : m.kind === 'poll' ? `투표: ${parsePoll(m.body)?.q ?? ''}`
+  : chars(m.body) > 80 ? `${[...m.body].slice(0, 80).join('')}…` : m.body;
+
+const isFile = (kind: Message['kind']) => kind === 'image' || kind === 'voice';
+
+/** 투표의 질문과 고를 것을 다듬는다 */
+function cleanPoll(d: any): { body: string; multi: boolean; options: number } {
+  const line = (v: unknown, max: number) => (typeof v === 'string' ? moderation.mask(v.replace(/\s+/g, ' ').trim()) : '').slice(0, max * 2);
+  const q = line(d.q, POLL_Q_MAX);
+  const options = (Array.isArray(d.options) ? d.options.slice(0, POLL_MAX_OPTIONS + 1) : []).map((o: unknown) => line(o, POLL_OPTION_MAX)).filter(Boolean);
+  if (!q || chars(q) > POLL_Q_MAX) throw new AppError(`질문을 ${POLL_Q_MAX}자 안으로 적어 주세요`);
+  if (options.length < 2 || options.length > POLL_MAX_OPTIONS) throw new AppError(`고를 것을 2개에서 ${POLL_MAX_OPTIONS}개까지 적어 주세요`);
+  if (options.some((o: string) => chars(o) > POLL_OPTION_MAX)) throw new AppError(`고를 것은 ${POLL_OPTION_MAX}자 안으로 적어 주세요`);
+  if (new Set(options).size !== options.length) throw new AppError('같은 것을 두 번 적었어요');
+  return { body: JSON.stringify({ q, options }), multi: !!d.multi, options: options.length };
+}
 
 /** 새 메시지를 그 방 사람들에게 전한다. 앱을 보고 있지 않은 사람에게는 푸시로 */
 async function deliver(socket: S, r: db.RoomInfo, message: Message) {
@@ -36,7 +56,8 @@ async function deliver(socket: S, r: db.RoomInfo, message: Message) {
     if (!r.canFriend) emitTo(others, 'user:online', { id: uid, on: true });
   }
 
-  const targets = (await db.pushTargets(r.id, uid)).filter((id) => others.includes(id));
+  // 나를 부른 글은 그 방의 알림을 꺼 두었어도 알려 준다
+  const targets = (await db.pushTargets(r.id, uid, message.mentions ?? [])).filter((id) => others.includes(id));
   if (!targets.length) return;
   const payload: push.PushPayload = {
     title: r.kind === 'group' ? r.title : from.nickname,
@@ -93,7 +114,14 @@ export function bind(socket: S) {
 
     limit(socket, 'msg', 30, 10_000, '너무 빠르게 보내고 있어요. 잠시만요');
     const m: db.NewMessage = { kind: 'text', body: '', clientId };
-    if (d.kind === 'image') {
+    if (d.kind === 'poll') {
+      if (r.kind !== 'group') throw new AppError('투표는 단체 대화방에서 할 수 있어요');
+      const poll = cleanPoll(d);
+      limit(socket, 'poll', 5, 600_000, '투표를 너무 자주 만들고 있어요. 잠시 뒤에 해 주세요');
+      m.kind = 'poll';
+      m.body = poll.body;
+      m.poll = poll;
+    } else if (d.kind === 'image') {
       limit(socket, 'photo', 8, 60_000, '사진을 너무 빠르게 보내고 있어요. 잠시만요');
       m.kind = 'image';
       m.body = await saveChatPhoto(d.data);
@@ -107,6 +135,11 @@ export function bind(socket: S) {
       if (!text) throw new AppError('보낼 내용을 입력해 주세요');
       if (chars(text) > MESSAGE_MAX) throw new AppError(`한 번에 ${MESSAGE_MAX}자까지 보낼 수 있어요`);
       m.body = moderation.mask(text);
+      // 부를 수 있는 것은 지금 그 방에 있고 내 말을 볼 수 있는 사람뿐이다
+      if (r.kind === 'group' && Array.isArray(d.mentions)) {
+        const can = new Set(audience(r, uid));
+        m.mentions = [...new Set(d.mentions as unknown[])].filter((id): id is string => typeof id === 'string' && can.has(id)).slice(0, MENTION_MAX);
+      }
     }
     if (Number.isSafeInteger(d.replyTo)) {
       const target = await db.getMessageFor(uid, d.replyTo);
@@ -116,13 +149,13 @@ export function bind(socket: S) {
 
     const message = await db.addMessage(r.id, uid, m).catch(async (e) => {
       // 저장하는 사이에 방이 사라졌다. 방금 올린 사진·음성이 주인 없이 남지 않게 지운다
-      if (m.kind !== 'text') storage.remove(m.body);
+      if (isFile(m.kind)) storage.remove(m.body);
       if (!(await db.getRoomInfo(r.id))) throw new AppError('사라진 대화방이에요');
       throw e;
     });
     if (!message) {
       // 같은 메시지가 다른 연결로 간발의 차이로 먼저 들어왔다
-      if (m.kind !== 'text') storage.remove(m.body);
+      if (isFile(m.kind)) storage.remove(m.body);
       const other = await already();
       if (other) return other;
       throw new AppError('보내지 못했어요. 다시 시도해 주세요');
@@ -137,9 +170,11 @@ export function bind(socket: S) {
   handle(socket, 'msg:delete', async (d) => {
     const was = Number.isSafeInteger(d.id) ? await db.eraseMessage(d.id, uid) : null;
     if (!was) throw new AppError('지울 수 없는 메시지예요');
-    if (was.kind !== 'text') storage.remove(was.body);
+    if (isFile(was.kind)) storage.remove(was.body);
+    translate.forget(String(was.id));
     const r = await db.getRoomInfo(was.roomId);
     if (!r) return;
+    if (was.wasNotice) emitTo(r.members, 'room:meta', { roomId: r.id, notice: null });
     const gone = { roomId: r.id, id: was.id };
     io.to(userRoom(uid)).emit('msg:deleted', gone);
     // 읽기 전에 지웠으면 안 읽은 개수도 하나 줄어든다. 단체방은 사람마다 세지 않고 줄일 사람만 가린다
@@ -156,10 +191,81 @@ export function bind(socket: S) {
     limit(socket, 'react', 30, 10_000, '너무 빠르게 누르고 있어요. 잠시만요');
     if (!(REACTIONS as readonly string[]).includes(d.emoji)) throw new AppError('쓸 수 없는 공감이에요');
     const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
-    if (!m || !['text', 'image', 'voice'].includes(m.kind)) throw new AppError('사라진 메시지예요');
+    if (!m || !['text', 'image', 'voice', 'poll'].includes(m.kind)) throw new AppError('사라진 메시지예요');
     const r = await requireRoom(m.roomId, uid);
     const reactions = await db.react(m.id, uid, d.emoji);
     emitTo([uid, ...audience(r, uid)], 'msg:reacted', { roomId: r.id, id: m.id, reactions });
+  });
+
+  // 다른 대화방으로 전달한다. 사진과 음성은 그 방의 것으로 하나 더 저장한다 (원본이 먼저 지워져도 남고, 방마다 따로 잠긴다)
+  handle(socket, 'msg:forward', async (d) => {
+    const src = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
+    if (!src || !['text', 'image', 'voice'].includes(src.kind)) throw new AppError('전달할 수 없는 메시지예요');
+    const ids = [...new Set((Array.isArray(d.roomIds) ? d.roomIds : []).filter((x: unknown): x is string => typeof x === 'string'))] as string[];
+    if (!ids.length || ids.length > FORWARD_MAX) throw new AppError(`한 번에 ${FORWARD_MAX}곳까지 전달할 수 있어요`);
+    limit(socket, 'forward', 20, 60_000, '너무 빠르게 전달하고 있어요. 잠시만요');
+    const targets: db.RoomInfo[] = [];
+    for (const id of ids) {
+      const r = await requireRoom(id, uid);
+      if (r.kind === 'direct' && (await db.isBlockedEither(uid, peerOf(r, uid)))) throw new AppError('대화할 수 없는 상대가 있어요');
+      targets.push(r);
+    }
+    const sent: { message: Message; room: Awaited<ReturnType<typeof db.getRoom>> }[] = [];
+    for (const r of targets) {
+      const body = isFile(src.kind) ? await copyChatFile(src.body) : src.body;
+      if (!body) throw new AppError('사라진 메시지예요');
+      const message = await db.addMessage(r.id, uid, { kind: src.kind, body, sec: src.sec, fwd: true }).catch(() => null);
+      if (!message) {
+        if (isFile(src.kind)) storage.remove(body);
+        continue; // 그 사이 방이 사라졌다
+      }
+      counters.messages++;
+      await deliver(socket, r, message);
+      const room = await db.getRoom(r.id, uid);
+      if (r.kind === 'direct') toMyOthers().emit('msg:new', { message, room });
+      sent.push({ message, room });
+    }
+    if (!sent.length) throw new AppError('사라진 대화방이에요');
+    return { sent };
+  });
+
+  handle(socket, 'poll:vote', async (d) => {
+    limit(socket, 'vote', 30, 10_000, '너무 빠르게 누르고 있어요. 잠시만요');
+    const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
+    if (!m || m.kind !== 'poll') throw new AppError('사라진 투표예요');
+    const r = await requireRoom(m.roomId, uid);
+    const choices = (Array.isArray(d.choices) ? d.choices.slice(0, POLL_MAX_OPTIONS) : []).filter((n: unknown): n is number => Number.isSafeInteger(n));
+    const poll = await db.polls.vote(m.id, uid, choices);
+    if (!poll) throw new AppError('마감된 투표예요');
+    // 무엇을 골랐는지는 본인(의 다른 기기)에게만, 나머지에게는 표의 수만 알린다
+    const { mine, ...open } = poll;
+    emitTo(r.members.filter((id) => id !== uid), 'poll:update', { roomId: r.id, id: m.id, poll: open });
+    toUser(uid).emit('poll:update', { roomId: r.id, id: m.id, poll });
+    return { poll };
+  });
+
+  handle(socket, 'poll:close', async (d) => {
+    const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
+    if (!m || m.kind !== 'poll' || m.senderId !== uid) throw new AppError('만든 사람만 마감할 수 있어요');
+    const r = await requireRoom(m.roomId, uid);
+    if (!(await db.polls.close(m.id, uid))) throw new AppError('이미 마감된 투표예요');
+    emitTo(r.members, 'poll:update', { roomId: r.id, id: m.id, poll: { closed: true } });
+  });
+
+  // 번역해 달라고 누른 글 하나만 번역 서비스에 보낸다
+  handle(socket, 'msg:translate', async (d) => {
+    if (!translate.enabled) throw new AppError('지금은 번역을 쓸 수 없어요');
+    if (typeof d.to !== 'string' || !Object.hasOwn(TRANSLATE_LANGS, d.to)) throw new AppError('번역할 수 없는 말이에요');
+    const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
+    if (!m || m.kind !== 'text') throw new AppError('번역할 수 없는 메시지예요');
+    limit(socket, 'translate', 30, 600_000, '번역을 너무 많이 했어요. 잠시 뒤에 다시 해 주세요');
+    try {
+      return { text: await translate.translate(String(m.id), m.body, d.to as TranslateLang) };
+    } catch (e) {
+      if (e instanceof translate.Unsupported) throw new AppError('번역할 수 없는 말이에요');
+      console.error('[translate]', (e as Error).message);
+      throw new AppError('번역하지 못했어요. 잠시 뒤에 다시 해 주세요');
+    }
   });
 
   handle(socket, 'msg:read', async (d) => {

@@ -78,6 +78,24 @@ export function bind(socket: S) {
     return { members };
   });
 
+  // 공지: 방장이 그 방의 글 하나를 맨 위에 걸어 둔다. id 를 비우면 내린다
+  handle(socket, 'group:notice', async (d) => {
+    const r = await requireRoom(d.roomId, uid);
+    if (r.kind !== 'group' || r.ownerId !== uid) throw new AppError('방장만 할 수 있어요');
+    if (d.id === null || d.id === undefined) {
+      await db.setNotice(r.id, null);
+      emitTo(r.members, 'room:meta', { roomId: r.id, notice: null });
+      return;
+    }
+    limit(socket, 'notice', 10, 600_000, '공지를 너무 자주 바꾸고 있어요. 잠시 뒤에 해 주세요');
+    const m = Number.isSafeInteger(d.id) ? await db.getMessageFor(uid, d.id) : null;
+    if (!m || m.roomId !== r.id || m.kind !== 'text') throw new AppError('글로 된 메시지만 공지로 걸 수 있어요');
+    await db.setNotice(r.id, m.id);
+    // 공지를 쓴 사람과 차단한 사이면 그 사람에게는 보이지 않는다
+    for (const id of r.members) toUser(id).emit('room:meta', { roomId: r.id, notice: await db.noticeOf(r.id, id) });
+    await announce(r.id, uid, `${socket.data.name} 님이 공지를 걸었어요`);
+  });
+
   handle(socket, 'group:kick', async (d) => {
     const r = await requireRoom(d.roomId, uid);
     if (r.kind !== 'group' || r.ownerId !== uid) throw new AppError('방장만 할 수 있어요');

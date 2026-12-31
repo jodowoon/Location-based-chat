@@ -96,7 +96,8 @@ export function connectSocket() {
   s.on('msg:read', ({ roomId, at }: { roomId: string; at: number }) => st.patchRoom(roomId, { peerReadAt: at }));
   s.on('room:read', ({ roomId }: { roomId: string }) => st.patchRoom(roomId, { unread: 0 }));
   s.on('room:muted', ({ roomId, muted }: { roomId: string; muted: boolean }) => st.patchRoom(roomId, { muted }));
-  s.on('room:meta', ({ roomId, ...meta }: { roomId: string; memberCount: number; ownerId: string | null }) => st.patchRoom(roomId, meta));
+  s.on('room:meta', ({ roomId, ...meta }: { roomId: string } & Partial<Pick<Room, 'memberCount' | 'ownerId' | 'notice'>>) => st.patchRoom(roomId, meta));
+  s.on('poll:update', (d: { roomId: string; id: number; poll: Partial<NonNullable<Message['poll']>> }) => st.patchPoll(d.roomId, d.id, d.poll));
   s.on('typing', ({ roomId, userId, name }: { roomId: string; userId: string; name: string }) => st.setTyping(roomId, { until: Date.now() + 3000, userId, name }));
 
   s.on('room:deleted', ({ roomId, expired, kicked }: { roomId: string; expired?: boolean; kicked?: boolean }) => {
@@ -213,5 +214,14 @@ export async function loadOlder(roomId: string) {
     /* 다시 올리면 또 불러온다 */
   } finally {
     loadingOlder = false;
+  }
+}
+
+/** 남은 지난 대화를 모두 불러온다 (대화 검색, 공지로 건 글 찾아가기) */
+export async function loadAll(roomId: string) {
+  for (let i = 0; i < 60 && useStore.getState().more[roomId]; i++) {
+    const first = useStore.getState().messages[roomId]?.[0]?.id;
+    await loadOlder(roomId);
+    if (useStore.getState().messages[roomId]?.[0]?.id === first) break; // 더 받지 못했다
   }
 }

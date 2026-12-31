@@ -424,6 +424,30 @@ ALTER TABLE users ADD COLUMN notice TEXT;
 DELETE FROM push_subs WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions);
 `,
   },
+  {
+    id: 7,
+    name: '전달 표시, 부르기, 단체방 공지, 투표',
+    sql: `
+ALTER TABLE messages ADD COLUMN fwd INTEGER NOT NULL DEFAULT 0;
+-- 부른 사람들의 id (JSON 배열). 누구를 불렀는지는 알림을 보내는 데 쓰이므로 잠그지 않는다
+ALTER TABLE messages ADD COLUMN mentions TEXT;
+ALTER TABLE rooms ADD COLUMN notice_id INTEGER;
+
+-- 투표. 질문과 고를 것은 메시지 본문에 잠겨 있고, 여기에는 표만 있다. 메시지가 지워지면 함께 지워진다
+CREATE TABLE polls (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  multi INTEGER NOT NULL DEFAULT 0,
+  options INTEGER NOT NULL,
+  closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE poll_votes (
+  message_id INTEGER NOT NULL REFERENCES polls(message_id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  choice INTEGER NOT NULL,
+  PRIMARY KEY (message_id, user_id, choice)
+) WITHOUT ROWID;
+`,
+  },
 ];
 
 /** 이미 적혀 있던 대화와 개인정보를 잠근다. 여기서 쓰는 자리 이름(aad)은 db.ts 와 같아야 한다 */

@@ -179,3 +179,9 @@ export const IconBellOff = make(
   </>,
 );
 export const IconAlert = make(<path d="M12 7.5v5.5M12 16.5h.01M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Z" fill="none" />);
+export const IconForward = make(<path d="M14.5 5.5 20 11l-5.5 5.5M19.5 11H10a6 6 0 0 0-6 6v1.5" fill="none" />);
+export const IconPin = make(<path d="M4 10.5v3l9 4.5V6Zm9-4.5 6-2.5v17l-6-2.5M7 14.5V19h3v-3" fill="none" />);
+export const IconPoll = make(<path d="M5 20V10M12 20V4M19 20v-7" fill="none" strokeWidth={3} />);
+export const IconCheck = make(<path d="m5 12.5 4.5 4.5L19 7.5" fill="none" />);
+export const IconUp = make(<path d="m6 15 6-6 6 6" fill="none" />);
+export const IconDown = make(<path d="m6 9 6 6 6-6" fill="none" />);
