@@ -36,9 +36,10 @@ export async function bugs(stage: Stage) {
   const roomAB = await talk(a, b);
 
   console.log('멀쩡한 말과 금지어');
-  const said = async (body: string) => (await a.ask('msg:send', { roomId: roomAB, body })).message.body as string;
-  for (const text of ['다시 발표할게요', '혹시 발 아파요?', '어디야? 동네야?', '병 신고했어', '기존 나무', '동시발생', '생존나이']) check(`"${text}" 는 가리지 않는다`, (await said(text)) === text);
-  for (const text of ['씨발', '씨.발', '시1발', '시 발', '씨\u200b발', '이 병신아', '씨발'.normalize('NFD')]) check(`${JSON.stringify(text)} 는 가린다`, (await said(text)).includes('＊'));
+  /** 친구가 아닌 사람에게 보내 본다. 막히면 null */
+  const said = async (body: string) => ((await a.ask('msg:send', { roomId: roomAB, body })).message?.body ?? null) as string | null;
+  for (const text of ['다시 발표할게요', '혹시 발 아파요?', '어디야? 동네야?', '병 신고했어', '기존 나무', '동시발생', '생존나이']) check(`"${text}" 는 그대로 간다`, (await said(text)) === text);
+  for (const text of ['씨발', '씨.발', '시1발', '시 발', '씨\u200b발', '이 병신아', '씨발'.normalize('NFD')]) check(`${JSON.stringify(text)} 는 막는다`, (await said(text)) === null);
 
   console.log('남인 척하는 이름');
   const rename = (nickname: string) => a.ask('profile:update', { nickname });
@@ -195,7 +196,7 @@ export async function bugs(stage: Stage) {
   await runTool(stage, 'admin.ts', ['unban', phoneR]);
   check('서버를 다루는 사람은 그 번호를 풀어 줄 수 있다', !!(await rejoin()).body.token);
   for (const word of ['constructor', '__proto__']) await adm.ask('admin:word', { word });
-  check('어떤 말을 금지어로 넣어도 거르기가 망가지지 않는다', (await said('씨발')).includes('＊') && (await said('constructor')).includes('＊'));
+  check('어떤 말을 금지어로 넣어도 거르기가 망가지지 않는다', (await said('씨발')) === null && (await said('constructor')) === null);
 
   console.log('알림');
   const push = await openPushService(3998);

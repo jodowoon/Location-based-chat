@@ -55,15 +55,26 @@ async function cleanEnvelope(raw: unknown, socket: S, r: db.RoomInfo): Promise<s
   return JSON.stringify({ v: 1, sid: e.sid, spk: e.spk, epk: e.epk, iv: e.iv, ct: e.ct, to });
 }
 
+/**
+ * 친구끼리의 1:1 대화에서는 어떤 말이든 그대로 간다.
+ * 그 밖(친구가 아닌 사람과의 대화, 여러 사람이 있는 동네 대화방)에서는 금지어가 든 글을 받지 않는다.
+ */
+const freeTalk = (r: db.RoomInfo, uid: string) => r.kind === 'direct' && !!friendsOf.get(uid)?.has(peerOf(r, uid) ?? '');
+const BAD_WORDS = '쓸 수 없는 말이 들어 있어 보내지 않았어요. 친구가 된 뒤에는 자유롭게 말할 수 있어요';
+function refuseBadWords(r: db.RoomInfo, uid: string, text: string) {
+  if (!freeTalk(r, uid) && moderation.contains(text)) throw new AppError(r.kind === 'group' ? '쓸 수 없는 말이 들어 있어 보내지 않았어요' : BAD_WORDS, 'bad_words');
+}
+
 /** 투표의 질문과 고를 것을 다듬는다 */
 function cleanPoll(d: any): { body: string; multi: boolean; options: number } {
-  const line = (v: unknown, max: number) => (typeof v === 'string' ? moderation.mask(v.replace(/\s+/g, ' ').trim()) : '').slice(0, max * 2);
+  const line = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '').slice(0, max * 2);
   const q = line(d.q, POLL_Q_MAX);
   const options = (Array.isArray(d.options) ? d.options.slice(0, POLL_MAX_OPTIONS + 1) : []).map((o: unknown) => line(o, POLL_OPTION_MAX)).filter(Boolean);
   if (!q || chars(q) > POLL_Q_MAX) throw new AppError(`질문을 ${POLL_Q_MAX}자 안으로 적어 주세요`);
   if (options.length < 2 || options.length > POLL_MAX_OPTIONS) throw new AppError(`고를 것을 2개에서 ${POLL_MAX_OPTIONS}개까지 적어 주세요`);
   if (options.some((o: string) => chars(o) > POLL_OPTION_MAX)) throw new AppError(`고를 것은 ${POLL_OPTION_MAX}자 안으로 적어 주세요`);
   if (new Set(options).size !== options.length) throw new AppError('같은 것을 두 번 적었어요');
+  if ([q, ...options].some((s: string) => moderation.contains(s))) throw new AppError('쓸 수 없는 말이 들어 있어 투표를 만들지 않았어요', 'bad_words');
   return { body: JSON.stringify({ q, options }), multi: !!d.multi, options: options.length };
 }
 
@@ -178,7 +189,8 @@ export function bind(socket: S) {
       const text = typeof d.body === 'string' ? d.body.trim() : '';
       if (!text) throw new AppError('보낼 내용을 입력해 주세요');
       if (chars(text) > MESSAGE_MAX) throw new AppError(`한 번에 ${MESSAGE_MAX}자까지 보낼 수 있어요`);
-      m.body = moderation.mask(text);
+      refuseBadWords(r, uid, text);
+      m.body = text.normalize('NFC');
       // 부를 수 있는 것은 지금 그 방에 있고 내 말을 볼 수 있는 사람뿐이다
       if (r.kind === 'group' && Array.isArray(d.mentions)) {
         const can = new Set(audience(r, uid));
@@ -252,6 +264,8 @@ export function bind(socket: S) {
     for (const id of ids) {
       const r = await requireRoom(id, uid);
       if (r.kind === 'direct' && (await db.isBlockedEither(uid, peerOf(r, uid)))) throw new AppError('대화할 수 없는 상대가 있어요');
+      // 친구에게서 받은 거친 말을 친구가 아닌 사람에게 넘길 수는 없다
+      if (src.kind === 'text') refuseBadWords(r, uid, src.body);
       targets.push(r);
     }
     const sent: { message: Message; room: Awaited<ReturnType<typeof db.getRoom>> }[] = [];

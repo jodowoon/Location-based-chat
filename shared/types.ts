@@ -378,7 +378,7 @@ export const INTERESTS = [
 ] as const;
 
 /** 약관 판. 약관 내용을 바꾸면 이 값을 올린다 — 모든 사람이 다음 접속 때 다시 동의하게 된다 */
-export const LEGAL_VERSION = '2026-12-31.1';
+export const LEGAL_VERSION = '2026-12-31.2';
 /** 가입할 수 있는 가장 어린 나이(만) */
 export const MIN_AGE = 14;
 /** 이 날짜가 지나면 사실상 풀리지 않는 정지(영구 정지)를 뜻한다 */

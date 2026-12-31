@@ -1,9 +1,40 @@
 // 대화방 기능: 전달, 부르기(멘션), 단체방 공지, 투표, 번역.
-import { JPEG, VOICE, check, file, join, openPushService, sleep, talk, until, type Stage } from './harness';
+import { JPEG, VOICE, befriend, check, file, join, openPushService, sleep, talk, until, type Stage } from './harness';
 
 const HERE = { lat: 37.5665, lng: 126.978 };
 
 export async function chat2({ peek }: Stage) {
+  console.log('친구와 친구가 아닌 사람');
+  {
+    const p = await join('말하는이');
+    const pal = await join('오랜친구');
+    const stranger = await join('처음본이');
+    const withPal = await befriend(p, pal);
+    const withStranger = await talk(p, stranger);
+    const toPal = await p.ask('msg:send', { roomId: withPal, body: '야 이 병신아 ㅋㅋ' });
+    check('친구에게는 어떤 말이든 그대로 간다', toPal.ok && toPal.message.body === '야 이 병신아 ㅋㅋ', toPal);
+    const back = await pal.ask('msg:send', { roomId: withPal, body: '씨발 깜짝이야' });
+    check('친구가 하는 말도 그대로 온다', back.ok && back.message.body === '씨발 깜짝이야', back);
+    const toStranger = await p.ask('msg:send', { roomId: withStranger, body: '야 이 병신아' });
+    check('친구가 아닌 사람에게는 욕설이 든 글이 보내지지 않는다', toStranger.ok === false && toStranger.code === 'bad_words', toStranger);
+    const hist = await stranger.ask('room:history', { roomId: withStranger });
+    check('막힌 글은 상대에게 닿지 않는다', !hist.messages.some((m: { body: string }) => m.body.includes('병신')));
+    check('친구가 아닌 사람에게도 멀쩡한 말은 간다', (await p.ask('msg:send', { roomId: withStranger, body: '반가워요' })).ok);
+    const fwd = await p.ask('msg:forward', { id: back.message.id, roomIds: [withStranger] });
+    check('친구에게서 받은 욕설을 친구가 아닌 사람에게 전달할 수 없다', fwd.ok === false && fwd.code === 'bad_words', fwd);
+    const gid = (await p.ask('group:create', { lat: 37.5665, lng: 126.978, title: '말조심 방' })).room.id;
+    await pal.ask('group:join', { roomId: gid, lat: 37.5665, lng: 126.978 });
+    const inGroup = await p.ask('msg:send', { roomId: gid, body: '씨발' });
+    check('동네 대화방에서는 친구가 있어도 욕설이 보내지지 않는다', inGroup.ok === false && inGroup.code === 'bad_words', inGroup);
+    const poll = await p.ask('msg:send', { roomId: gid, kind: 'poll', q: '누가 병신이야', options: ['나', '너'] });
+    check('욕설이 든 투표는 만들어지지 않는다', poll.ok === false && poll.code === 'bad_words', poll);
+    await p.ask('friend:remove', { userId: pal.id });
+    await sleep(300);
+    const after = await p.ask('msg:send', { roomId: withPal, body: '씨발' });
+    check('친구를 끊으면 다시 막힌다', after.ok === false && after.code === 'bad_words', after);
+    for (const c of [p, pal, stranger]) c.socket.close();
+  }
+
   console.log('전달');
   const a = await join('전달가');
   const b = await join('전달나');

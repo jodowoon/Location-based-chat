@@ -214,7 +214,7 @@ export async function core(stage: Stage, TTL: number) {
   const bigImg = await a.ask('msg:send', { roomId, kind: 'image', data: `data:image/jpeg;base64,${Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(490_000)]).toString('base64')}` });
   check('너무 큰 사진은 받지 않는다', bigImg.ok === false);
   const rude = await a.ask('msg:send', { roomId, body: '이런 씨 발 진짜' });
-  check('대화 속 부적절한 말은 가려져 전달된다', rude.ok && rude.message.body === '이런 ＊＊＊ 진짜', rude.message?.body);
+  check('친구 사이의 대화는 거친 말도 그대로 전달된다', rude.ok && rude.message.body === '이런 씨 발 진짜', rude);
   const fine = await a.ask('msg:send', { roomId, body: '여기가 시발점이에요' });
   check('멀쩡한 낱말은 가리지 않는다', fine.message?.body === '여기가 시발점이에요', fine.message?.body);
   check('부적절한 말이 든 소개는 저장되지 않는다', (await a.ask('profile:update', { bio: 'ㅅㅂ 심심해' })).ok === false);
@@ -382,7 +382,7 @@ export async function core(stage: Stage, TTL: number) {
   const w1 = await adm.ask('admin:word', { word: '바보멍청이' });
   await sleep(300);
   const masked = await e2.ask('msg:send', { roomId: roomCE, body: '바보멍청이 같으니' });
-  check('운영자가 넣은 금지어는 모든 프로세스에서 곧바로 가려진다', w1.ok && masked.message?.body === '＊＊＊＊＊ 같으니', masked.message?.body);
+  check('운영자가 넣은 금지어는 모든 프로세스에서 곧바로 막힌다', w1.ok && masked.ok === false && masked.code === 'bad_words', masked);
   await adm.ask('admin:word', { word: '바보멍청이', remove: true });
 
   await adm.ask('admin:resolve', { id: list.reports[0].id, action: 'suspend7', note: '확인함' });

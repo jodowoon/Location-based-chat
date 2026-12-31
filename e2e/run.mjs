@@ -164,8 +164,10 @@ try {
   ok('사진을 보내면 줄어든 크기로 대화에 올라간다', photoInfo.w > 0 && photoInfo.w <= 1280 && photoInfo.src.startsWith('data:image/jpeg') && photoInfo.size < 480000, JSON.stringify(photoInfo));
   await a.fill('.composer textarea', '아 씨발 깜짝이야');
   await a.tap('.send');
-  await a.waitForFunction(() => [...document.querySelectorAll('.msg.mine .bubble')].some((b) => b.textContent.includes('＊＊')), null, { timeout: 5000 });
-  ok('부적절한 말은 가려져서 올라간다', true);
+  await a.waitForSelector('.msg-why', { timeout: 5000 });
+  ok('친구가 아닌 사람에게 욕설을 보내면 보내지지 않고 까닭을 알려 준다', /쓸 수 없는 말/.test(await a.locator('.msg-why').last().innerText()));
+  await a.waitForTimeout(300);
+  await shot(a, '08b-욕설-막힘.png');
   await a.waitForTimeout(500);
   await shot(a, '18-대화-사진이모티콘.png');
   await a.locator('.photo-bubble').first().tap();
